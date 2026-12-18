@@ -2543,6 +2543,8 @@ interface BrowserLiveSession {
   pendingTurnReset: boolean;
   turnEndedAt: number;
   fallbackTranscribing?: boolean;
+  geminiSttFailed?: boolean;
+  geminiSttConsecutiveFailures: number;
   dgWs: WebSocket | null;
   dgConnecting: boolean;
   dgReady: boolean;
@@ -10859,6 +10861,8 @@ export class ErrorOverlay {}
         pendingTurnReset: false,
         turnEndedAt: 0,
         fallbackTranscribing: false,
+        geminiSttFailed: false,
+        geminiSttConsecutiveFailures: 0,
         dgWs: null,
         dgConnecting: false,
         dgReady: false,
@@ -11032,12 +11036,12 @@ export class ErrorOverlay {}
           !sessionObj.geminiSession &&
           sessionObj.connectingGeneration === null &&
           !sessionObj.fallbackTranscribing &&
-          sessionObj.pendingRawPcmBytes >= 16_000 &&
+          sessionObj.pendingRawPcmBytes >= 8_000 &&
           process.env.GEMINI_API_KEY
         ) {
           const rawPcm = Buffer.concat(sessionObj.pendingRawPcmChunks);
           clearRawPcmBuffer();
-          if (computePcm16Rms(rawPcm) >= 0.018) {
+          if (computePcm16Rms(rawPcm) >= 0.005) {
             sessionObj.fallbackTranscribing = true;
             const wavBuf = pcm16BufferToWav(rawPcm, 16000, 1);
             try {
@@ -11201,6 +11205,7 @@ export class ErrorOverlay {}
         if (
           sessionObj.closed ||
           sessionObj.engine !== 'streaming-stt-tts' ||
+          sessionObj.geminiSttFailed ||
           sessionObj.geminiSession ||
           sessionObj.connectingGeneration === sessionObj.sttGeneration ||
           !process.env.GEMINI_API_KEY
@@ -11209,6 +11214,8 @@ export class ErrorOverlay {}
         }
         const myGen = sessionObj.sttGeneration;
         sessionObj.connectingGeneration = myGen;
+        const connectStartedAt = Date.now();
+        let receivedAnyServerMsg = false;
         try {
           const gSession = await liveAi.live.connect({
             model: 'gemini-3.5-transcribe-live',
@@ -11225,6 +11232,8 @@ export class ErrorOverlay {}
                 ) {
                   return;
                 }
+                receivedAnyServerMsg = true;
+                sessionObj.geminiSttConsecutiveFailures = 0;
                 const content = message.serverContent;
                 if (!sessionObj.turnSpokenLocked && content?.interimInputTranscription?.text) {
                   let cleanInterim = sanitizeTranscriptPhrase(content.interimInputTranscription.text);
@@ -11296,7 +11305,10 @@ export class ErrorOverlay {}
                   (sessionObj.pendingTextBuffer.trim() || sessionObj.latestInterimText.trim())
                 ) {
                   if (turnFinished && sessionObj.pendingTurnReset) {
-                    void flushTranscriptToVoice();
+                    const phraseSnapshot = (
+                      sessionObj.pendingTextBuffer || sessionObj.latestInterimText
+                    ).trim();
+                    void flushTranscriptToVoice(phraseSnapshot || undefined);
                     rotateGeminiLiveStt();
                     return;
                   }
@@ -11318,6 +11330,16 @@ export class ErrorOverlay {}
               onclose: () => {
                 if (myGen === sessionObj.sttGeneration) {
                   sessionObj.geminiSession = null;
+                  if (!receivedAnyServerMsg && Date.now() - connectStartedAt < 2500) {
+                    sessionObj.geminiSttConsecutiveFailures += 1;
+                    if (sessionObj.geminiSttConsecutiveFailures >= 2 && !sessionObj.closed) {
+                      sessionObj.geminiSttFailed = true;
+                      safeSend({
+                        type: 'stt_fallback',
+                        message: 'Using low-latency phrase streaming fallback.',
+                      });
+                    }
+                  }
                 }
               },
             },
@@ -11350,6 +11372,8 @@ export class ErrorOverlay {}
         } catch (err) {
           console.warn('Could not open gemini-3.5-transcribe-live session:', err);
           if (myGen === sessionObj.sttGeneration) {
+            sessionObj.geminiSttConsecutiveFailures += 1;
+            sessionObj.geminiSttFailed = true;
             safeSend({
               type: 'stt_fallback',
               message: 'Using low-latency phrase streaming fallback.',
@@ -11455,16 +11479,10 @@ export class ErrorOverlay {}
         if (!continueTurn) {
           sessionObj.latestInterimText = '';
           sessionObj.dgEagerWarmSent = false;
-          // Only mark a Flux turn spoken when we actually have spoken text (or an explicit finished turn index),
-          // so an empty flush never blacklists an upcoming turn_index.
-          const idxToMark =
-            explicitFluxTurnIdx !== undefined
-              ? explicitFluxTurnIdx
-              : phraseToSpeak
-                ? sessionObj.dgFluxTurnIndex
-                : null;
-          if (typeof idxToMark === 'number') {
-            markFluxTurnSpoken(idxToMark);
+          // Only mark a Flux turn_index spoken when EndOfTurn explicitly finished that turn;
+          // blacklisting an open turn_index would silently drop Turn 2+ if Flux keeps the turn open.
+          if (typeof explicitFluxTurnIdx === 'number') {
+            markFluxTurnSpoken(explicitFluxTurnIdx);
           }
         }
         clearRawPcmBuffer();
@@ -11597,6 +11615,7 @@ export class ErrorOverlay {}
             addedTerms += 1;
           }
         }
+        const initialKeytermsCount = sessionObj.dgKeyterms.length;
         const dgUrl =
           activeTier === 'flux'
             ? `wss://api.deepgram.com/v2/listen?${query.toString()}`
@@ -11631,8 +11650,24 @@ export class ErrorOverlay {}
           sessionObj.dgFluxTurnIndex = null;
           // Fresh WS starts Flux turn_index back at 0; clear prior socket's spoken set so Turn 0 is never dropped
           sessionObj.dgSpokenTurnIndices.clear();
+          sessionObj.dgTurnConsumedNorm = '';
+          sessionObj.dgTurnLastTranscript = '';
           sessionObj.dgEagerWarmSent = false;
           sessionObj.dgLastAudioSentAt = Date.now();
+          // If client config delivered keyterms while the Flux socket was still handshaking, apply them now
+          if (
+            activeTier === 'flux' &&
+            sessionObj.dgKeyterms.length > 0 &&
+            initialKeytermsCount === 0
+          ) {
+            try {
+              dgSocket.send(
+                JSON.stringify({ type: 'Configure', keyterms: sessionObj.dgKeyterms }),
+              );
+            } catch {
+              // ignore
+            }
+          }
           if (sessionObj.dgKeepAliveTimer) clearInterval(sessionObj.dgKeepAliveTimer);
           sessionObj.dgKeepAliveTimer = setInterval(() => {
             if (dgSocket.readyState === WebSocket.OPEN) {
@@ -11641,7 +11676,7 @@ export class ErrorOverlay {}
                   // Deepgram /v2/listen rejects JSON KeepAlive; send WS ping AND a short silent PCM frame
                   // during pauses/PTT/mute so Deepgram's 10s audio-inactivity clock (NET-0001) never closes the stream.
                   dgSocket.ping();
-                  if (Date.now() - sessionObj.dgLastAudioSentAt >= 3000) {
+                  if (Date.now() - sessionObj.dgLastAudioSentAt >= 2000) {
                     dgSocket.send(fluxKeepAliveSilence);
                     sessionObj.dgLastAudioSentAt = Date.now();
                   }
@@ -11652,7 +11687,7 @@ export class ErrorOverlay {}
                 // ignore
               }
             }
-          }, activeTier === 'flux' ? 3500 : 4500);
+          }, activeTier === 'flux' ? 2500 : 4500);
           while (sessionObj.dgPendingPcmQueue.length > 0 && dgSocket.readyState === WebSocket.OPEN) {
             const buf = sessionObj.dgPendingPcmQueue.shift();
             if (buf && buf.length > 0) {
@@ -11698,12 +11733,16 @@ export class ErrorOverlay {}
             if (msg.type === 'Error' || msg.error || msg.err_msg) {
               const errCode = String(msg.code || '');
               const errDesc = String(msg.description || msg.err_msg || msg.error || '');
-              // Benign Flux turn-state warnings/errors (e.g., ForceEndTurn when turn already closed) must NOT kill the WS
+              // Benign Flux turn-state or dynamic-configure warnings/errors must NOT kill the live STT socket
               if (
                 /FORCE_END_TURN_NO_ACTIVE_TURN|NO_ACTIVE_TURN/i.test(errCode) ||
                 /FORCE_END_TURN_NO_ACTIVE_TURN|no active turn/i.test(errDesc)
               ) {
                 sessionObj.dgFluxTurnActive = false;
+                return;
+              }
+              if (/CONFIGURE|KEYTERM/i.test(errCode) || /configure|keyterm/i.test(errDesc)) {
+                console.warn(`Deepgram (${activeTier}) non-fatal configure warning:`, errCode || errDesc);
                 return;
               }
               receivedApiError = true;
@@ -11974,7 +12013,7 @@ export class ErrorOverlay {}
             return;
           }
 
-          if (openedOnce && !receivedApiError && openedAt > 0 && Date.now() - openedAt >= 8000) {
+          if (openedOnce && !receivedApiError && openedAt > 0 && Date.now() - openedAt >= 4000) {
             sessionObj.dgReconnectAttempts = 0;
           }
 
@@ -11985,6 +12024,14 @@ export class ErrorOverlay {}
               sessionObj.dgReconnectTimer = null;
               ensureDeepgramLiveStt();
             }, delayMs);
+            return;
+          }
+
+          // If Flux could not stay connected, step down to Nova-3 before giving up on Deepgram
+          if (sessionObj.dgModelIndex < tiers.length - 1) {
+            sessionObj.dgModelIndex += 1;
+            sessionObj.dgReconnectAttempts = 0;
+            ensureDeepgramLiveStt();
             return;
           }
 
@@ -12425,7 +12472,11 @@ export class ErrorOverlay {}
 
         if (kind === 'mic_pcm16' && sessionObj.engine === 'streaming-stt-tts') {
           if (getDeepgramApiKey() && !sessionObj.dgDisabled) {
-            if (!isKeepClockSilence && (sessionObj.dgFinalizePending || sessionObj.dgFinalWaitTimer)) {
+            if (
+              !isKeepClockSilence &&
+              frameRms >= 0.006 &&
+              (sessionObj.dgFinalizePending || sessionObj.dgFinalWaitTimer)
+            ) {
               const pendingCombined =
                 sessionObj.dgFinalBuffer.trim() && sanitizeTranscriptPhrase(sessionObj.latestInterimText)
                   ? mergeTranscriptChunk(
@@ -12438,9 +12489,16 @@ export class ErrorOverlay {}
                 sessionObj.dgFinalWaitTimer = null;
               }
               sessionObj.dgFinalizePending = false;
-              sessionObj.dgTurnConsumedNorm = '';
               sessionObj.dgTurnLastTranscript = '';
               if (pendingCombined) {
+                const norm = normalizeTranscriptWords(pendingCombined);
+                if (norm && sessionObj.dgTier === 'flux') {
+                  sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
+                    sessionObj.dgTurnConsumedNorm
+                      ? `${sessionObj.dgTurnConsumedNorm} ${norm}`
+                      : norm,
+                  );
+                }
                 sessionObj.dgFinalBuffer = pendingCombined;
                 // Do not blacklist dgFluxTurnIndex here — new speech may already belong to the next turn
                 flushDeepgramBuffer(false, null);
@@ -12464,7 +12522,7 @@ export class ErrorOverlay {}
             return;
           }
 
-          if (sessionObj.pendingTurnReset || sessionObj.turnSpokenLocked) {
+          if (!isKeepClockSilence && frameRms >= 0.0025 && (sessionObj.pendingTurnReset || sessionObj.turnSpokenLocked)) {
             if (
               sessionObj.turnSpokenLocked ||
               sessionObj.turnSpokenNorm ||
@@ -12489,7 +12547,11 @@ export class ErrorOverlay {}
             const dropped = sessionObj.pendingRawPcmChunks.shift();
             if (dropped) sessionObj.pendingRawPcmBytes -= dropped.length;
           }
-          if (!sessionObj.geminiSession && sessionObj.connectingGeneration !== sessionObj.sttGeneration) {
+          if (
+            !sessionObj.geminiSttFailed &&
+            !sessionObj.geminiSession &&
+            sessionObj.connectingGeneration !== sessionObj.sttGeneration
+          ) {
             void ensureGeminiLiveStt();
           }
           const pcm16Base64 = pcmBuf.toString('base64');
@@ -12845,16 +12907,25 @@ export class ErrorOverlay {}
                 return;
               }
               sessionObj.dgFinalizePending = true;
+              const hadAudio = sessionObj.dgAudioSinceFlush;
               sessionObj.dgAudioSinceFlush = false;
-              const fluxTurnIndexAtFlush = sessionObj.dgFluxTurnIndex;
               if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
                 try {
                   if (sessionObj.dgTier === 'flux') {
-                    // Only send ForceEndTurn when Flux actually has an open turn to avoid FORCE_END_TURN_NO_ACTIVE_TURN
-                    if (sessionObj.dgFluxTurnActive) {
+                    // Send a brief trailing silence cushion (320ms @ 16kHz PCM16) before ForceEndTurn
+                    // so PTT releases commit the final syllable cleanly without stalling Flux's turn clock.
+                    if (hadAudio || sessionObj.dgFluxTurnActive) {
+                      sessionObj.dgWs.send(Buffer.alloc(10240));
+                      sessionObj.dgLastAudioSentAt = Date.now();
+                    }
+                    if (sessionObj.dgFluxTurnActive || finalizedReady || hasInterim || hadAudio) {
                       sessionObj.dgWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
                     }
                   } else {
+                    if (hadAudio) {
+                      sessionObj.dgWs.send(Buffer.alloc(6400));
+                      sessionObj.dgLastAudioSentAt = Date.now();
+                    }
                     sessionObj.dgWs.send(JSON.stringify({ type: 'Finalize' }));
                   }
                 } catch {
@@ -12873,16 +12944,10 @@ export class ErrorOverlay {}
                     : finalizedPart || interimPart;
                 sessionObj.dgFinalBuffer = '';
                 sessionObj.latestInterimText = '';
-                sessionObj.dgTurnConsumedNorm = '';
                 sessionObj.dgTurnLastTranscript = '';
-                sessionObj.dgFluxTurnActive = false;
                 sessionObj.dgEagerWarmSent = false;
                 clearRawPcmBuffer();
                 if (fallbackText) {
-                  // Only blacklist the turn index that existed at flush time when we actually speak its fallback text
-                  if (typeof fluxTurnIndexAtFlush === 'number') {
-                    markFluxTurnSpoken(fluxTurnIndexAtFlush);
-                  }
                   const norm = normalizeTranscriptWords(fallbackText);
                   if (
                     norm &&
@@ -12899,6 +12964,15 @@ export class ErrorOverlay {}
                     sessionObj.lastDeepgramSpokenAt = Date.now();
                     sessionObj.dgWaitSpokenWords = norm.split(' ').filter(Boolean);
                     sessionObj.dgWaitSpokenAt = Date.now();
+                    // Track spoken words in dgTurnConsumedNorm instead of blacklisting turn_index,
+                    // so Turn 2+ is NEVER dropped if Flux kept the turn open after PTT/silence.
+                    if (sessionObj.dgTier === 'flux') {
+                      sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
+                        sessionObj.dgTurnConsumedNorm
+                          ? `${sessionObj.dgTurnConsumedNorm} ${norm}`
+                          : norm,
+                      );
+                    }
                   }
                   void flushTranscriptToVoice(fallbackText, { continueTurn: false });
                 } else {
@@ -12906,7 +12980,7 @@ export class ErrorOverlay {}
                   flushTwilioStreamTail(sessionObj.callSid);
                   safeSend({ type: 'interim_transcript', text: '' });
                 }
-              }, 380);
+              }, 420);
               return;
             }
 
@@ -13062,6 +13136,8 @@ export class ErrorOverlay {}
               const transcript = await transcribeAudioWithFallback('audio/wav', msg.wavBase64);
               if (transcript) {
                 await flushTranscriptToVoice(transcript);
+              } else {
+                safeSend({ type: 'spoken', text: '', aborted: true, pacerRemainingMs: 0 });
               }
             }
           }

@@ -105,9 +105,23 @@ export async function createSileroVadDetector(): Promise<SileroVadInstance> {
   // Serialize ONNX session runs because LSTM state must be updated sequentially
   let chain: Promise<number> = Promise.resolve(0);
   let pendingRuns = 0;
+  let pendingReset = false;
 
   const runChunk = async (frameFloat: Float32Array): Promise<number> => {
     if (disposed) return lastProb;
+    if (pendingReset) {
+      pendingReset = false;
+      context.fill(0);
+      lastProb = 0;
+      if (typeof stateTensor.dispose === 'function') {
+        try {
+          stateTensor.dispose();
+        } catch {
+          // ignore
+        }
+      }
+      stateTensor = createZeroStateTensor(ort);
+    }
     const withContext = new Float32Array(SILERO_CONTEXT_SAMPLES + SILERO_FRAME_SAMPLES);
     withContext.set(context, 0);
     withContext.set(frameFloat, SILERO_CONTEXT_SAMPLES);
@@ -115,26 +129,35 @@ export async function createSileroVadDetector(): Promise<SileroVadInstance> {
 
     const inputTensor = new ort.Tensor('float32', withContext, [1, withContext.length]);
     const prevState = stateTensor;
-    const out = await session.run({
-      input: inputTensor,
-      state: prevState,
-      sr: srTensor,
-    });
-    if (typeof inputTensor.dispose === 'function') {
-      inputTensor.dispose();
-    }
-    if (out.stateN) {
-      if (typeof prevState.dispose === 'function' && prevState !== out.stateN) {
-        prevState.dispose();
+    try {
+      const out = await session.run({
+        input: inputTensor,
+        state: prevState,
+        sr: srTensor,
+      });
+      if (out.stateN) {
+        if (typeof prevState.dispose === 'function' && prevState !== out.stateN) {
+          prevState.dispose();
+        }
+        stateTensor = out.stateN;
       }
-      stateTensor = out.stateN;
+      const prob = Number(out.output?.data?.[0] ?? 0);
+      if (out.output && typeof out.output.dispose === 'function') {
+        out.output.dispose();
+      }
+      lastProb = Number.isFinite(prob) ? Math.max(0, Math.min(1, prob)) : lastProb;
+      return lastProb;
+    } catch {
+      return lastProb;
+    } finally {
+      if (typeof inputTensor.dispose === 'function') {
+        try {
+          inputTensor.dispose();
+        } catch {
+          // ignore
+        }
+      }
     }
-    const prob = Number(out.output?.data?.[0] ?? 0);
-    if (out.output && typeof out.output.dispose === 'function') {
-      out.output.dispose();
-    }
-    lastProb = Number.isFinite(prob) ? Math.max(0, Math.min(1, prob)) : lastProb;
-    return lastProb;
   };
 
   return {
@@ -163,12 +186,9 @@ export async function createSileroVadDetector(): Promise<SileroVadInstance> {
       return next;
     },
     reset: () => {
-      context.fill(0);
+      // Defer tensor disposal until the serialized inference chain is idle so in-flight WASM runs never crash
+      pendingReset = true;
       lastProb = 0;
-      if (typeof stateTensor.dispose === 'function') {
-        stateTensor.dispose();
-      }
-      stateTensor = createZeroStateTensor(ort);
     },
     dispose: async () => {
       if (disposed) return;

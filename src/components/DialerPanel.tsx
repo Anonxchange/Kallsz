@@ -24,8 +24,7 @@ import {
   Headphones,
   Languages,
   SlidersHorizontal,
-  ChevronDown,
-  ChevronUp,
+  X,
 } from 'lucide-react';
 import type {
   CallLog,
@@ -1107,7 +1106,11 @@ export function DialerPanel({
         session.stream.getAudioTracks().forEach((t) => {
           t.enabled = true;
         });
-        if (session.captureCtx?.state === 'suspended') {
+        if (
+          session.captureCtx &&
+          session.captureCtx.state !== 'running' &&
+          session.captureCtx.state !== 'closed'
+        ) {
           void session.captureCtx.resume().catch(() => {});
         }
       } else if (activeCallRef.current?.phase === 'connected') {
@@ -1584,6 +1587,17 @@ export function DialerPanel({
     };
   }, [lastAudioUrl]);
 
+  useEffect(() => {
+    if (!showVocabDrawer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowVocabDrawer(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showVocabDrawer]);
+
   const playBase64Audio = (base64: string, mimeType: string) => {
     const bytes = decodeBase64ToBytes(base64);
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mimeType || 'audio/wav' });
@@ -1958,6 +1972,8 @@ export function DialerPanel({
               if (typeof msg.twilioStreamConnected === 'boolean') {
                 setTwilioStreamConnected(msg.twilioStreamConnected);
               }
+            } else if (msg.type === 'stt_ready') {
+              sttFallbackRef.current = false;
             } else if (msg.type === 'stt_reconfigured') {
               const langLabel = msg.sttLanguage || sttLanguageRef.current;
               const termCount = typeof msg.keytermCount === 'number' ? msg.keytermCount : 0;
@@ -2563,11 +2579,14 @@ export function DialerPanel({
         }
       }
       await captureCtx.resume().catch(() => {});
-      if (captureCtx.state === 'suspended') {
+      const resumeCaptureCtxIfNeeded = () => {
+        if (captureCtx.state !== 'running' && captureCtx.state !== 'closed') {
+          void captureCtx.resume().catch(() => {});
+        }
+      };
+      if (captureCtx.state !== 'running') {
         const resumeOnGesture = () => {
-          if (captureCtx.state === 'suspended') {
-            void captureCtx.resume().catch(() => {});
-          }
+          resumeCaptureCtxIfNeeded();
           if (captureCtx.state === 'running' || captureCtx.state === 'closed') {
             window.removeEventListener('pointerdown', resumeOnGesture);
             window.removeEventListener('keydown', resumeOnGesture);
@@ -2606,6 +2625,23 @@ export function DialerPanel({
         lastProbUiVal: 0,
       };
       micStreamSessionRef.current = session;
+      captureCtx.onstatechange = () => {
+        if (session.active && captureCtx.state !== 'running' && captureCtx.state !== 'closed') {
+          void captureCtx.resume().catch(() => {});
+        }
+      };
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (
+            session.active &&
+            micStreamSessionRef.current === session &&
+            activeCallRef.current?.phase === 'connected'
+          ) {
+            stopLiveMicSession();
+            void startLiveMicSession();
+          }
+        };
+      });
       setMicRecording(true);
       setMicSpeechDetected(false);
       micSpeechDetectedRef.current = false;
@@ -2646,19 +2682,24 @@ export function DialerPanel({
 
         // Feed Silero neural VAD asynchronously off 32ms frame without stalling outbound audio
         if (session.sileroVad && session.sileroReady) {
-          void session.sileroVad.processPcm16Bytes(pcm16Bytes).then((prob) => {
-            if (!session.active) return;
-            session.sileroProb = prob;
-            const uiNow = Date.now();
-            if (
-              uiNow - session.lastProbUiAt >= 120 &&
-              Math.abs(prob - session.lastProbUiVal) >= 0.05
-            ) {
-              session.lastProbUiAt = uiNow;
-              session.lastProbUiVal = prob;
-              setVadSpeechProb(prob);
-            }
-          });
+          void session.sileroVad
+            .processPcm16Bytes(pcm16Bytes)
+            .then((prob) => {
+              if (!session.active) return;
+              session.sileroProb = prob;
+              const uiNow = Date.now();
+              if (
+                uiNow - session.lastProbUiAt >= 120 &&
+                Math.abs(prob - session.lastProbUiVal) >= 0.05
+              ) {
+                session.lastProbUiAt = uiNow;
+                session.lastProbUiVal = prob;
+                setVadSpeechProb(prob);
+              }
+            })
+            .catch(() => {
+              // ignore transient WASM inference errors
+            });
         }
 
         const now = Date.now();
@@ -3091,8 +3132,16 @@ export function DialerPanel({
       pttHeldRef.current = true;
       setPttHeld(true);
       unlockAudio();
-      if (micStreamSessionRef.current?.captureCtx?.state === 'suspended') {
-        void micStreamSessionRef.current.captureCtx.resume().catch(() => {});
+      const activeMic = micStreamSessionRef.current;
+      if (activeMic?.active && activeMic.stream.getAudioTracks().every((t) => t.readyState === 'ended')) {
+        stopLiveMicSession();
+        void startLiveMicSession();
+      } else if (
+        activeMic?.captureCtx &&
+        activeMic.captureCtx.state !== 'running' &&
+        activeMic.captureCtx.state !== 'closed'
+      ) {
+        void activeMic.captureCtx.resume().catch(() => {});
       }
       notifyMicActivity(true);
       syncAudioGains();
@@ -3575,135 +3624,25 @@ export function DialerPanel({
                 </p>
               )}
 
-              <div className="p-3 rounded-lg bg-slate-50/80 border border-slate-200 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                    <Languages className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    Speech Recognition &amp; Vocabulary
+              <div className="space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowVocabDrawer(true)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-50/80 hover:bg-slate-100/90 border border-slate-200 transition-colors flex items-center justify-between gap-2 text-left"
+                >
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 min-w-0">
+                    <Languages className="w-4 h-4 text-teal-700 shrink-0" />
+                    <span className="truncate">Speech Recognition &amp; Vocabulary</span>
                   </span>
-                  <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                    {activeCall?.phase === 'connected'
-                      ? vadEngine === 'silero-wasm'
-                        ? 'Silero VAD'
-                        : vadEngine === 'dsp-fallback'
-                          ? 'DSP VAD'
-                          : 'VAD Loading'
-                      : 'Silero Ready'}{' '}
-                    &middot; {sttLanguage} &middot; {activeKeytermsPreview.length}/100 hints
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <div className="min-w-0">
-                    <label htmlFor="dialer-stt-language" className="sr-only">
-                      Recognition language
-                    </label>
-                    <select
-                      id="dialer-stt-language"
-                      value={sttLanguage}
-                      onChange={(e) => handleSelectSttLanguage(e.target.value)}
-                      className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
-                    >
-                      {STT_LANGUAGE_OPTIONS.map((opt) => (
-                        <option key={opt.code} value={opt.code}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowVocabDrawer((prev) => !prev)}
-                    className={`h-9 px-3 inline-flex items-center justify-between gap-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      showVocabDrawer
-                        ? 'bg-teal-50/70 border-teal-700 text-slate-900'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <span className="truncate">
-                      {activeKeytermsPreview.length > 0
-                        ? `Vocabulary Hints (${activeKeytermsPreview.length})`
-                        : 'Add Vocabulary Hints'}
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-600 shrink-0">
+                    <span>
+                      {sttLanguage} &middot; {activeKeytermsPreview.length} hints
                     </span>
-                    {showVocabDrawer ? (
-                      <ChevronUp className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleHighClarityCapture()}
-                    title="Keeps echo cancellation on while relaxing browser noise suppression to preserve quiet consonants (s, f, t, th) on headsets or quiet rooms."
-                    className={`h-9 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      highClarityCapture
-                        ? 'bg-teal-50/70 border-teal-700 text-slate-900'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
                     <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    <span>{highClarityCapture ? 'Capture: Raw Consonants' : 'Capture: Filtered AEC'}</span>
-                  </button>
-                </div>
-
-                {showVocabDrawer && (
-                  <div className="pt-2 border-t border-slate-200 space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
-                      <span>Boost recognition of names, brands, numbers, or jargon (comma or line separated).</span>
-                      <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                        {activeKeytermsPreview.length}/100
-                      </span>
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={customKeytermsText}
-                      onChange={(e) => handleChangeCustomKeytermsText(e.target.value)}
-                      placeholder="e.g., Acuity Labs, Kalls, Mateo Alvarez, SKU-409, Cardiology"
-                      className="w-full p-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700 resize-y"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 select-none cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={includeContactKeyterms}
-                          onChange={(e) => handleToggleIncludeContacts(e.target.checked)}
-                          className="rounded border-slate-300 text-teal-700 focus:ring-teal-700"
-                        />
-                        <span>Include saved contact names</span>
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={handleImportVocabularyFromScripts}
-                          className="h-7 px-2.5 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md whitespace-nowrap"
-                        >
-                          Import Scripts &amp; Contacts
-                        </button>
-                        {customKeytermsText.trim() && (
-                          <button
-                            type="button"
-                            onClick={() => handleChangeCustomKeytermsText('')}
-                            className="h-7 px-2.5 text-[11px] font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded-md whitespace-nowrap"
-                          >
-                            Clear
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={handleApplyVocabularyLive}
-                          className="h-7 px-2.5 text-[11px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap"
-                        >
-                          {activeCall?.phase === 'connected' ? 'Apply to Live Call' : 'Save Hints'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
+                  </span>
+                </button>
                 {sttConfigStatus && (
-                  <p className="text-[11px] text-teal-800 font-medium">{sttConfigStatus}</p>
+                  <p className="text-[11px] text-teal-800 font-medium px-0.5">{sttConfigStatus}</p>
                 )}
               </div>
             </div>
@@ -4059,8 +3998,19 @@ export function DialerPanel({
                               pttHeldRef.current = true;
                               setPttHeld(true);
                               unlockAudio();
-                              if (micStreamSessionRef.current?.captureCtx?.state === 'suspended') {
-                                void micStreamSessionRef.current.captureCtx.resume().catch(() => {});
+                              const activeMic = micStreamSessionRef.current;
+                              if (
+                                activeMic?.active &&
+                                activeMic.stream.getAudioTracks().every((t) => t.readyState === 'ended')
+                              ) {
+                                stopLiveMicSession();
+                                void startLiveMicSession();
+                              } else if (
+                                activeMic?.captureCtx &&
+                                activeMic.captureCtx.state !== 'running' &&
+                                activeMic.captureCtx.state !== 'closed'
+                              ) {
+                                void activeMic.captureCtx.resume().catch(() => {});
                               }
                               notifyMicActivity(true);
                               syncAudioGains();
@@ -4909,6 +4859,187 @@ export function DialerPanel({
           </div>
         )}
       </section>
+
+      {showVocabDrawer && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="speech-vocab-modal-title"
+          onClick={() => setShowVocabDrawer(false)}
+        >
+          <div
+            className="w-full sm:max-w-lg bg-white rounded-t-2xl sm:rounded-2xl border-t sm:border border-slate-200 shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+              <span className="w-10 h-1 rounded-full bg-slate-300" />
+            </div>
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3
+                  id="speech-vocab-modal-title"
+                  className="text-sm font-semibold text-slate-900 inline-flex items-center gap-2"
+                >
+                  <Languages className="w-4 h-4 text-teal-700 shrink-0" />
+                  <span>Speech Recognition &amp; Vocabulary</span>
+                </h3>
+                <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                  {activeCall?.phase === 'connected'
+                    ? vadEngine === 'silero-wasm'
+                      ? 'Silero VAD'
+                      : vadEngine === 'dsp-fallback'
+                        ? 'DSP VAD'
+                        : 'VAD Loading'
+                    : 'Silero Ready'}{' '}
+                  &middot; {sttLanguage} &middot; {activeKeytermsPreview.length}/100 hints
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVocabDrawer(false)}
+                aria-label="Close Speech Recognition and Vocabulary"
+                className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dialer-stt-language"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Recognition Language
+                </label>
+                <select
+                  id="dialer-stt-language"
+                  value={sttLanguage}
+                  onChange={(e) => handleSelectSttLanguage(e.target.value)}
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                >
+                  {STT_LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700">
+                  Microphone Capture Mode
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleHighClarityCapture()}
+                  className={`w-full px-3 py-2.5 rounded-lg border transition-colors flex items-center justify-between gap-2 text-left ${
+                    highClarityCapture
+                      ? 'bg-teal-50/70 border-teal-700 text-slate-900'
+                      : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                      <span>
+                        {highClarityCapture ? 'Capture: Raw Consonants' : 'Capture: Filtered AEC'}
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                      {highClarityCapture
+                        ? 'Relaxes browser noise suppression to preserve quiet consonants (s, f, t, th).'
+                        : 'Uses browser echo cancellation and noise filtering for busy rooms.'}
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-semibold text-teal-700 shrink-0">Switch</span>
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="dialer-vocab-hints"
+                    className="text-xs font-semibold text-slate-700"
+                  >
+                    Vocabulary Hints
+                  </label>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                    {activeKeytermsPreview.length}/100
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Boost recognition of names, brands, numbers, or jargon (comma or line separated).
+                </p>
+                <textarea
+                  id="dialer-vocab-hints"
+                  rows={4}
+                  value={customKeytermsText}
+                  onChange={(e) => handleChangeCustomKeytermsText(e.target.value)}
+                  placeholder="e.g., Acuity Labs, Kalls, Mateo Alvarez, SKU-409, Cardiology"
+                  className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700 resize-y"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeContactKeyterms}
+                      onChange={(e) => handleToggleIncludeContacts(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-700"
+                    />
+                    <span>Include saved contact names</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleImportVocabularyFromScripts}
+                      className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg whitespace-nowrap"
+                    >
+                      Import Scripts &amp; Contacts
+                    </button>
+                    {customKeytermsText.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleChangeCustomKeytermsText('')}
+                        className="h-8 px-2.5 text-xs font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg whitespace-nowrap"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {sttConfigStatus && (
+                <p className="text-xs text-teal-800 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2 font-medium">
+                  {sttConfigStatus}
+                </p>
+              )}
+            </div>
+
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/80 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowVocabDrawer(false)}
+                className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleApplyVocabularyLive();
+                  setShowVocabDrawer(false);
+                }}
+                className="h-9 px-4 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+              >
+                {activeCall?.phase === 'connected' ? 'Apply to Live Call' : 'Save Hints'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
