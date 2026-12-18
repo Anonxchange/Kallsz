@@ -136,6 +136,8 @@ export function mapSmsRow(m: Record<string, unknown>) {
   return {
     id: String(m.id || ''),
     workspaceId: String(m.workspace_id || ''),
+    fromPhone: String(m.from_phone || ''),
+    toPhone: String(m.to_phone || ''),
     contactPhone: String(m.contact_phone || ''),
     contactName: String(m.contact_name || ''),
     direction: String(m.direction || 'outbound'),
