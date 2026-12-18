@@ -604,11 +604,11 @@ export function NumbersBalancePanel({
         )}
       </section>
 
-      {/* Section 3: Buy a Dedicated SignalWire Number (Available to Every User Using Their Prepaid Balance) */}
+      {/* Section 3: Buy a Dedicated Call Server Number (Available to Every User Using Their Prepaid Balance) */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900">Buy Your Own SignalWire Number</h2>
+            <h2 className="text-lg font-semibold text-slate-900">Buy Your Own Call Server Number</h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Standard local numbers: $2.99/mo · Toll-free &amp; $1+ numbers: $4.99/mo · Available balance: {formatUsd(walletBalanceCents)}.
             </p>
@@ -620,7 +620,7 @@ export function NumbersBalancePanel({
           <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
             <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-amber-700" />
             <span>
-              <strong>Top-up required before buying:</strong> You can browse available SignalWire numbers below, but your account must be topped up before you can purchase a number.
+              <strong>Top-up required before buying:</strong> You can browse available Call Server numbers below, but your account must be topped up before you can purchase a number.
             </span>
           </div>
         )}
@@ -629,7 +629,7 @@ export function NumbersBalancePanel({
           <div className="sm:col-span-2">
             <label className="block text-xs font-medium text-slate-600 mb-1.5">Provider</label>
             <div className="w-full h-10 px-2.5 text-sm font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg flex items-center">
-              SignalWire
+              Call Server
             </div>
           </div>
 

@@ -25,6 +25,9 @@ import {
   Languages,
   SlidersHorizontal,
   X,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   CallLog,
@@ -208,8 +211,15 @@ export function DialerPanel({
   const [livePhrase, setLivePhrase] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pstn' | 'local-preview'>('all');
+  const [historyFromDate, setHistoryFromDate] = useState('');
+  const [historyToDate, setHistoryToDate] = useState('');
+  const [historyPage, setHistoryPage] = useState(1);
+  const HISTORY_PAGE_SIZE = 25;
+  const [historyCalls, setHistoryCalls] = useState<CallLog[] | null>(null);
+  const [historyTotalCount, setHistoryTotalCount] = useState(0);
+  const [historyTotalPages, setHistoryTotalPages] = useState(1);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [calling, setCalling] = useState(false);
-  const [testingRing, setTestingRing] = useState(false);
   const [previewOnly, setPreviewOnly] = useState(false);
   const [liveEngine, setLiveEngine] = useState<LiveSpeechEngine>(() => {
     try {
@@ -1403,6 +1413,14 @@ export function DialerPanel({
         previewSourcesRef.current.add(source);
         source.onended = () => {
           previewSourcesRef.current.delete(source);
+          if (
+            previewSourcesRef.current.size === 0 &&
+            (!playbackCtxRef.current || nextPreviewTimeRef.current <= playbackCtxRef.current.currentTime + 0.05)
+          ) {
+            const tailUntil = Date.now() + 480;
+            previewDuckUntilRef.current = tailUntil;
+            speakerDuckUntilRef.current = tailUntil;
+          }
         };
       } else {
         callerSourcesRef.current.add(source);
@@ -1447,7 +1465,7 @@ export function DialerPanel({
       const remainingMs = Math.max(0, (timeRef.current - now) * 1000);
 
       if (isSelfPreview) {
-        const duckUntil = Date.now() + Math.min(remainingMs + 100, 1800);
+        const duckUntil = Date.now() + Math.min(remainingMs + 550, 25000);
         previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, duckUntil);
         speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
       } else if (!speakerMutedRef.current && speakerVolumeRef.current > 0.02) {
@@ -2036,6 +2054,14 @@ export function DialerPanel({
             } else if (msg.type === 'synthesizing') {
               speakingRef.current = true;
               setSpeaking(true);
+              if (
+                !headsetModeRef.current &&
+                (activeCallRef.current?.mode === 'local-preview' || monitorSelfPstnRef.current)
+              ) {
+                const preDuck = Date.now() + 1400;
+                previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, preDuck);
+                speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, preDuck);
+              }
               if (activeCallRef.current?.mode === 'pstn') {
                 triggerEchoGuardWindow(450);
               } else {
@@ -2058,6 +2084,20 @@ export function DialerPanel({
               speakingRef.current = false;
               setSpeaking(false);
               setLiveCaption('');
+              if (
+                !msg.aborted &&
+                !headsetModeRef.current &&
+                (activeCallRef.current?.mode === 'local-preview' || monitorSelfPstnRef.current)
+              ) {
+                const remainingPreviewMs =
+                  playbackCtxRef.current && nextPreviewTimeRef.current > playbackCtxRef.current.currentTime
+                    ? (nextPreviewTimeRef.current - playbackCtxRef.current.currentTime) * 1000
+                    : 0;
+                const tailMs = Math.max(550, Math.min(remainingPreviewMs + 500, 25000));
+                const duckUntil = Date.now() + tailMs;
+                previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, duckUntil);
+                speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
+              }
               if (!msg.aborted && activeCallRef.current?.mode === 'pstn') {
                 const guardMs =
                   typeof msg.pacerRemainingMs === 'number' && msg.pacerRemainingMs > 0
@@ -2707,46 +2747,34 @@ export function DialerPanel({
         const isPttActive = isPttMode && pttHeldRef.current;
         const isHeadset = headsetModeRef.current;
 
-        // Avoid feeding quiet speaker bleed back into laptop mic while still letting direct speech/laughter through
+        // Strictly gate laptop/phone mic while your own cloned voice plays out of the speaker
+        // so Hands-Free never transcribes and repeats its own playback.
         const audioElPlaying = Boolean(
           audioRef.current &&
             !audioRef.current.paused &&
             !audioRef.current.ended &&
             audioRef.current.readyState >= 2,
         );
+        const previewAudioActive = previewSourcesRef.current.size > 0;
         const speakerDuckActive =
           !isPttMode &&
           !isHeadset &&
           (call.mode === 'local-preview' || monitorSelfPstnRef.current) &&
-          (now < speakerDuckUntilRef.current ||
+          (previewAudioActive ||
+            now < speakerDuckUntilRef.current ||
             (call.mode === 'local-preview' &&
               (now < previewDuckUntilRef.current || audioElPlaying)));
-        const clearDirectSpeechDuringDuck = session.sileroReady
-          ? session.sileroProb >= 0.62 && rms >= Math.max(0.004, session.noiseFloor * 2.0)
-          : rms >= Math.max(0.006, session.noiseFloor * 2.4);
 
-        if (speakerDuckActive && !clearDirectSpeechDuringDuck) {
+        if (speakerDuckActive) {
           updateMicLevelMeter(0);
           session.consecutiveVoiceFrames = 0;
-          const duckFlushMs = 480;
-          if (session.speechDetected && now - session.lastVoiceAt >= duckFlushMs) {
+          if (session.speechDetected) {
             session.speechDetected = false;
             session.preRoll = [];
+            session.utteranceChunks = [];
             micSpeechDetectedRef.current = false;
             setMicSpeechDetected(false);
             notifyMicActivity(false);
-            if (liveEngineRef.current === 'rvc-stream' && liveWsRef.current?.readyState === WebSocket.OPEN) {
-              liveWsRef.current.send(JSON.stringify({ type: 'rvc_flush' }));
-            } else if (
-              liveEngineRef.current === 'streaming-stt-tts' &&
-              !sttFallbackRef.current &&
-              liveWsRef.current?.readyState === WebSocket.OPEN
-            ) {
-              lastFlushPhraseAtRef.current = now;
-              liveWsRef.current.send(JSON.stringify({ type: 'flush_phrase' }));
-            } else {
-              flushUtteranceChunks(false);
-            }
           }
           if (
             liveEngineRef.current === 'streaming-stt-tts' &&
@@ -2898,7 +2926,7 @@ export function DialerPanel({
 
         // Path A1 (STT -> TTS): Truly continuous 32ms live mic PCM16 stream so Deepgram acoustic baseline never drops syllables
         if (isStreamingStt) {
-          const trailingSilenceMs = deepgramConfiguredRef.current ? 950 : 520;
+          const trailingSilenceMs = deepgramConfiguredRef.current ? 1250 : 520;
           if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= trailingSilenceMs) {
             session.speechDetected = false;
             session.preRoll = [];
@@ -2910,6 +2938,13 @@ export function DialerPanel({
               lastFlushPhraseAtRef.current = now;
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
+          }
+          if (callerIsLoud && !confirmedVoice && !session.speechDetected) {
+            if (wsOpen && now - lastKeepClockAtRef.current >= 220) {
+              lastKeepClockAtRef.current = now;
+              sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', keepClockSilenceRef.current);
+            }
+            return;
           }
           if (wsOpen) {
             while (session.pendingWsChunks.length > 0) {
@@ -3381,11 +3416,78 @@ export function DialerPanel({
     }
   };
 
-  const filteredCalls = useMemo(() => {
+  // Reset to page 1 whenever search, type filter, or calendar dates change
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [searchQuery, statusFilter, historyFromDate, historyToDate]);
+
+  // Load server-paginated & calendar-date-filtered call history (25 per page, supports arbitrarily old history)
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setHistoryLoading(true);
+      try {
+        const token = await getToken();
+        const params = new URLSearchParams({
+          page: String(historyPage),
+          pageSize: String(HISTORY_PAGE_SIZE),
+          filter: statusFilter,
+          tzOffsetMin: String(new Date().getTimezoneOffset()),
+        });
+        if (historyFromDate) params.set('fromDate', historyFromDate);
+        if (historyToDate) params.set('toDate', historyToDate);
+        if (searchQuery.trim()) params.set('search', searchQuery.trim());
+
+        const resp = await fetch(`/api/calls/history?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok || cancelled) return;
+        const data = await readJsonResponse<{
+          calls?: CallLog[];
+          totalCount?: number;
+          totalPages?: number;
+        }>(resp);
+        if (!cancelled && Array.isArray(data.calls)) {
+          setHistoryCalls(data.calls);
+          setHistoryTotalCount(typeof data.totalCount === 'number' ? data.totalCount : data.calls.length);
+          setHistoryTotalPages(Math.max(1, Number(data.totalPages || 1)));
+        }
+      } catch {
+        // Fallback to local callLogs memo below if offline
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
+      }
+    }, searchQuery.trim() ? 220 : 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    getToken,
+    historyPage,
+    statusFilter,
+    historyFromDate,
+    historyToDate,
+    searchQuery,
+    callLogs.length,
+    callLogs[0]?.id,
+    callLogs[0]?.status,
+    callLogs[0]?.durationSec,
+  ]);
+
+  const localFilteredCalls = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return callLogs.filter((call) => {
       if (statusFilter === 'pstn' && call.telephonyProvider === 'browser-audio') return false;
       if (statusFilter === 'local-preview' && call.telephonyProvider !== 'browser-audio') return false;
+      if (historyFromDate || historyToDate) {
+        const dt = call.createdAt ? new Date(call.createdAt) : null;
+        if (!dt || Number.isNaN(dt.getTime())) return false;
+        const localYmd = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+        if (historyFromDate && localYmd < historyFromDate) return false;
+        if (historyToDate && localYmd > historyToDate) return false;
+      }
       if (!q) return true;
       return (
         call.contactPhone.toLowerCase().includes(q) ||
@@ -3394,7 +3496,89 @@ export function DialerPanel({
         call.staffName.toLowerCase().includes(q)
       );
     });
-  }, [callLogs, searchQuery, statusFilter]);
+  }, [callLogs, searchQuery, statusFilter, historyFromDate, historyToDate]);
+
+  const displayedCalls = useMemo(() => {
+    if (historyCalls !== null) return historyCalls;
+    const start = (historyPage - 1) * HISTORY_PAGE_SIZE;
+    return localFilteredCalls.slice(start, start + HISTORY_PAGE_SIZE);
+  }, [historyCalls, localFilteredCalls, historyPage]);
+
+  const effectiveTotalCount = historyCalls !== null ? historyTotalCount : localFilteredCalls.length;
+  const effectiveTotalPages =
+    historyCalls !== null
+      ? historyTotalPages
+      : Math.max(1, Math.ceil(localFilteredCalls.length / HISTORY_PAGE_SIZE));
+
+  const formatYmdLocal = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  const applyQuickDatePreset = (preset: 'all' | 'today' | '7d' | '30d') => {
+    if (preset === 'all') {
+      setHistoryFromDate('');
+      setHistoryToDate('');
+      return;
+    }
+    const now = new Date();
+    const toStr = formatYmdLocal(now);
+    const from = new Date(now);
+    if (preset === '7d') from.setDate(now.getDate() - 6);
+    if (preset === '30d') from.setDate(now.getDate() - 29);
+    setHistoryFromDate(formatYmdLocal(from));
+    setHistoryToDate(toStr);
+  };
+
+  const todayYmd = formatYmdLocal(new Date());
+  const sevenDaysAgoYmd = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 6);
+    return formatYmdLocal(d);
+  })();
+  const thirtyDaysAgoYmd = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 29);
+    return formatYmdLocal(d);
+  })();
+
+  const activeDatePreset: 'all' | 'today' | '7d' | '30d' | 'custom' =
+    !historyFromDate && !historyToDate
+      ? 'all'
+      : historyFromDate === todayYmd && historyToDate === todayYmd
+        ? 'today'
+        : historyFromDate === sevenDaysAgoYmd && historyToDate === todayYmd
+          ? '7d'
+          : historyFromDate === thirtyDaysAgoYmd && historyToDate === todayYmd
+            ? '30d'
+            : 'custom';
+
+  const paginationNumbers = useMemo(() => {
+    const pages: Array<number | 'ellipsis'> = [];
+    if (effectiveTotalPages <= 7) {
+      for (let i = 1; i <= effectiveTotalPages; i += 1) pages.push(i);
+      return pages;
+    }
+    pages.push(1);
+    if (historyPage > 3) pages.push('ellipsis');
+    const start = Math.max(2, historyPage - 1);
+    const end = Math.min(effectiveTotalPages - 1, historyPage + 1);
+    for (let i = start; i <= end; i += 1) pages.push(i);
+    if (historyPage < effectiveTotalPages - 2) pages.push('ellipsis');
+    pages.push(effectiveTotalPages);
+    return pages;
+  }, [historyPage, effectiveTotalPages]);
+
+  const formatCallTimestamp = (iso?: string) => {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
 
   const formatDuration = (secs: number) => {
     const m = Math.floor(secs / 60);
@@ -4409,9 +4593,9 @@ export function DialerPanel({
                 return (
                   <div className="space-y-2.5 pt-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-600">Carrier</span>
+                      <span className="text-xs font-medium text-slate-600">Call Server</span>
                       <div className="px-2.5 py-1 text-xs font-medium rounded-md bg-slate-100 text-slate-900">
-                        SignalWire · {signalwireReady ? 'Connected' : 'Setup Pending'}
+                        Call Server · {signalwireReady ? 'Connected' : 'Setup Pending'}
                       </div>
                     </div>
 
@@ -4741,102 +4925,245 @@ export function DialerPanel({
       </div>
 
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="p-4 sm:px-6 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">Recent Cloned-Voice Calls</h3>
-            <p className="text-xs text-slate-500">Logged across all workspace staff with per-call cost tracking</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter phone or staff..."
-                className="h-9 pl-8 pr-3 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
-              />
+        <div className="p-4 sm:px-6 border-b border-slate-200 space-y-3.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">Call History &amp; Activity</h3>
+              <p className="text-xs text-slate-500">
+                Browse recent and archived calls with date filters, duration, and per-call cost tracking
+              </p>
             </div>
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-              {(['all', 'pstn', 'local-preview'] as const).map((tab) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 sm:flex-initial">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search phone, name, or notes..."
+                  className="w-full sm:w-52 h-9 pl-8 pr-3 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                />
+              </div>
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                {(['all', 'pstn', 'local-preview'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setStatusFilter(tab)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      statusFilter === tab
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab === 'all' ? 'All' : tab === 'pstn' ? 'Call Server' : 'Audio Test'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Calendar Date Range Selector for Old & Recent History */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 mr-1">
+                <Calendar className="w-3.5 h-3.5 text-teal-700" />
+                Date Range:
+              </span>
+              {(
+                [
+                  { id: 'all', label: 'All Time' },
+                  { id: 'today', label: 'Today' },
+                  { id: '7d', label: 'Last 7 Days' },
+                  { id: '30d', label: 'Last 30 Days' },
+                ] as const
+              ).map((preset) => (
                 <button
-                  key={tab}
+                  key={preset.id}
                   type="button"
-                  onClick={() => setStatusFilter(tab)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    statusFilter === tab
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => applyQuickDatePreset(preset.id)}
+                  className={`h-7 px-2.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                    activeDatePreset === preset.id
+                      ? 'bg-teal-50 border-teal-300 text-teal-800'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  {tab === 'all' ? 'All' : tab === 'pstn' ? 'Call Server' : 'Audio Test'}
+                  {preset.label}
                 </button>
               ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span>From</span>
+                <input
+                  type="date"
+                  value={historyFromDate}
+                  max={historyToDate || todayYmd}
+                  onChange={(e) => setHistoryFromDate(e.target.value)}
+                  className="h-8 px-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                  aria-label="Filter calls from date"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span>To</span>
+                <input
+                  type="date"
+                  value={historyToDate}
+                  min={historyFromDate || undefined}
+                  max={todayYmd}
+                  onChange={(e) => setHistoryToDate(e.target.value)}
+                  className="h-8 px-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                  aria-label="Filter calls to date"
+                />
+              </label>
+              {(historyFromDate || historyToDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHistoryFromDate('');
+                    setHistoryToDate('');
+                  }}
+                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+                >
+                  <X className="w-3 h-3" />
+                  Clear
+                </button>
+              )}
             </div>
           </div>
         </div>
 
-        {filteredCalls.length === 0 ? (
+        {historyLoading && displayedCalls.length === 0 ? (
+          <div className="p-10 text-center text-xs text-slate-500">Loading call history...</div>
+        ) : displayedCalls.length === 0 ? (
           <div className="p-10 text-center space-y-2">
-            <p className="text-sm font-medium text-slate-700">No calls recorded yet</p>
+            <p className="text-sm font-medium text-slate-700">
+              {historyFromDate || historyToDate || searchQuery.trim()
+                ? 'No calls match this date range or filter'
+                : 'No calls recorded yet'}
+            </p>
             <p className="text-xs text-slate-500">
-              Place your first cloned-voice call above to see real duration, voice engine, and cost telemetry.
+              {historyFromDate || historyToDate || searchQuery.trim()
+                ? 'Try selecting a wider calendar date range or clearing your search filter.'
+                : 'Place your first call above to see duration, server routing, and per-call cost tracking.'}
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
-                  <th className="py-2.5 px-4 sm:px-6">Recipient</th>
-                  <th className="py-2.5 px-4">Staff</th>
-                  <th className="py-2.5 px-4">Stack</th>
-                  <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-4 text-right">Duration</th>
-                  <th className="py-2.5 px-4 sm:px-6 text-right">Est. Cost</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredCalls.map((call) => (
-                  <tr key={call.id} className="hover:bg-slate-50 transition-colors">
-                    <td className="py-2.5 px-4 sm:px-6">
-                      <div className="font-medium text-slate-900">
-                        {call.contactName || call.contactPhone}
-                      </div>
-                      <div className="text-xs text-slate-500 font-mono tabular-nums">
-                        {call.direction === 'inbound' ? 'Inbound · ' : 'Outbound · '}
-                        {call.contactPhone}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">{call.staffName}</td>
-                    <td className="py-2.5 px-4 text-xs text-slate-500 whitespace-nowrap">
-                      {formatCallServerLabel(call.telephonyProvider)} · {formatVoiceEngineLabel(call.voiceProvider)}
-                    </td>
-                    <td className="py-2.5 px-4 whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                          call.status === 'completed' || call.status === 'active'
-                            ? 'text-emerald-700'
-                            : call.status === 'failed'
-                              ? 'text-red-700'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        {call.status}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                      {formatDuration(call.durationSec)}
-                    </td>
-                    <td className="py-2.5 px-4 sm:px-6 text-right font-mono tabular-nums text-slate-900">
-                      ${(call.estimatedCostCents / 100).toFixed(4)}
-                    </td>
+          <>
+            <div className={`overflow-x-auto ${historyLoading ? 'opacity-60 transition-opacity' : ''}`}>
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
+                    <th className="py-2.5 px-4 sm:px-6">Date &amp; Time</th>
+                    <th className="py-2.5 px-4">Recipient</th>
+                    <th className="py-2.5 px-4">Server &amp; Voice</th>
+                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4 text-right">Duration</th>
+                    <th className="py-2.5 px-4 sm:px-6 text-right">Est. Cost</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {displayedCalls.map((call) => (
+                    <tr key={call.id} className="hover:bg-slate-50 transition-colors">
+                      <td className="py-2.5 px-4 sm:px-6 text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatCallTimestamp(call.createdAt)}
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium text-slate-900">
+                          {call.contactName || call.contactPhone}
+                        </div>
+                        <div className="text-xs text-slate-500 font-mono tabular-nums">
+                          {call.direction === 'inbound' ? 'Inbound · ' : 'Outbound · '}
+                          {call.contactPhone}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 text-xs text-slate-500 whitespace-nowrap">
+                        {formatCallServerLabel(call.telephonyProvider)} · {formatVoiceEngineLabel(call.voiceProvider)}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-medium capitalize ${
+                            call.status === 'completed' || call.status === 'active'
+                              ? 'text-emerald-700'
+                              : call.status === 'failed'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {call.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {formatDuration(call.durationSec)}
+                      </td>
+                      <td className="py-2.5 px-4 sm:px-6 text-right font-mono tabular-nums text-slate-900">
+                        ${(call.estimatedCostCents / 100).toFixed(4)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 25-per-page History Pagination Bar */}
+            <div className="px-4 sm:px-6 py-3 border-t border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-slate-600 font-mono tabular-nums">
+                Showing{' '}
+                <span className="font-semibold text-slate-900">
+                  {Math.min(effectiveTotalCount, (historyPage - 1) * HISTORY_PAGE_SIZE + 1)}–
+                  {Math.min(effectiveTotalCount, historyPage * HISTORY_PAGE_SIZE)}
+                </span>{' '}
+                of <span className="font-semibold text-slate-900">{effectiveTotalCount}</span> calls
+                <span className="text-slate-400"> · 25 per page</span>
+              </div>
+
+              <div className="flex items-center gap-1 self-end sm:self-auto">
+                <button
+                  type="button"
+                  disabled={historyPage <= 1 || historyLoading}
+                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-45 rounded-lg transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Prev
+                </button>
+
+                {paginationNumbers.map((item, idx) =>
+                  item === 'ellipsis' ? (
+                    <span key={`e-${idx}`} className="px-1.5 text-xs text-slate-400">
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={item}
+                      type="button"
+                      disabled={historyLoading}
+                      onClick={() => setHistoryPage(item)}
+                      className={`h-8 min-w-8 px-2 text-xs font-mono tabular-nums font-medium rounded-lg border transition-colors ${
+                        item === historyPage
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {item}
+                    </button>
+                  ),
+                )}
+
+                <button
+                  type="button"
+                  disabled={historyPage >= effectiveTotalPages || historyLoading}
+                  onClick={() => setHistoryPage((p) => Math.min(effectiveTotalPages, p + 1))}
+                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-45 rounded-lg transition-colors"
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </>
         )}
       </section>
 

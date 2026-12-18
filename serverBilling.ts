@@ -390,7 +390,7 @@ export async function resolveUserOwnedNumber(params: {
     return {
       ok: false,
       statusCode: 500,
-      error: `Could not verify your owned SignalWire numbers: ${error.message}`,
+      error: `Could not verify your owned Call Server numbers: ${error.message}`,
     };
   }
 
@@ -404,7 +404,7 @@ export async function resolveUserOwnedNumber(params: {
       ok: false,
       statusCode: 422,
       error:
-        'You do not own a SignalWire phone number yet. Go to Numbers & Balance and buy your own SignalWire number before placing calls or sending SMS.',
+        'You do not own a Call Server phone number yet. Go to Numbers & Balance and buy your own Call Server number before placing calls or sending SMS.',
     };
   }
 
@@ -420,7 +420,7 @@ export async function resolveUserOwnedNumber(params: {
       return {
         ok: false,
         statusCode: 403,
-        error: `You can only call or text using a SignalWire phone number that you personally own (${reqRaw} is not owned by your account).`,
+        error: `You can only call or text using a Call Server phone number that you personally own (${reqRaw} is not owned by your account).`,
       };
     }
     return {

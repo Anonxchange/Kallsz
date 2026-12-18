@@ -537,7 +537,7 @@ export function SmsInboxPanel({
     }
     if (!senderPhone) {
       setErrorBanner(
-        'You do not own a SignalWire phone number yet. Buy a number under Numbers & Balance before sending SMS.',
+        'You do not own a Call Server phone number yet. Buy a number under Numbers & Balance before sending SMS.',
       );
       return false;
     }
@@ -824,7 +824,7 @@ export function SmsInboxPanel({
           <p className="text-xs text-slate-500 mt-0.5">
             Active SMS line:{' '}
             <span className="font-mono text-slate-800">
-              {defaultFromPhone || 'No SignalWire number purchased yet'}
+              {defaultFromPhone || 'No Call Server number purchased yet'}
             </span>
             {rateCard ? ` · ${formatCents(smsRateCents)}/segment` : ''}
           </p>
@@ -962,7 +962,7 @@ export function SmsInboxPanel({
                     <p className="text-xs text-slate-500">
                       {defaultFromPhone
                         ? `Incoming SMS sent to ${defaultFromPhone} will appear here automatically in real time.`
-                        : 'Buy a SignalWire number under Numbers & Balance to start receiving inbound SMS.'}
+                        : 'Buy a Call Server number under Numbers & Balance to start receiving inbound SMS.'}
                     </p>
                   </div>
                 ) : (
@@ -1011,7 +1011,7 @@ export function SmsInboxPanel({
                     <SendHorizontal className="w-6 h-6 text-slate-300 mx-auto" />
                     <p className="text-sm font-medium text-slate-700">No sent messages yet</p>
                     <p className="text-xs text-slate-500">
-                      Click New Message to send an SMS from your SignalWire line.
+                      Click New Message to send an SMS from your Call Server line.
                     </p>
                   </div>
                 ) : (
@@ -1240,7 +1240,7 @@ export function SmsInboxPanel({
                         {activeDraftId ? 'Edit Draft' : 'New SMS Message'}
                       </h2>
                       <p className="text-[11px] text-slate-500">
-                        Send directly via SignalWire or save to Drafts.
+                        Send directly via Call Server or save to Drafts.
                       </p>
                     </div>
                   </div>
@@ -1286,7 +1286,7 @@ export function SmsInboxPanel({
                         </select>
                       ) : (
                         <div className="h-10 px-3 flex items-center text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-                          Buy a SignalWire number under Numbers &amp; Balance first
+                          Buy a Call Server number under Numbers &amp; Balance first
                         </div>
                       )}
                     </div>
@@ -1458,7 +1458,7 @@ export function SmsInboxPanel({
                               Outbox · {contactName}
                             </h2>
                             <p className="text-xs font-mono tabular-nums text-slate-500">
-                              To {toPhone} · From {fromPhone || 'SignalWire Line'}
+                              To {toPhone} · From {fromPhone || 'Call Server Line'}
                             </p>
                           </div>
                         </div>

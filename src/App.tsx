@@ -1460,18 +1460,16 @@ export default function App() {
           <div className="space-y-2">
             <span className="text-lg font-bold tracking-tight text-slate-900">Kall</span>
             <h1 className="text-2xl font-semibold text-slate-900">
-              Private Cloned-Voice Dialer &amp; Shared SMS Workspace
+              Voice Calling &amp; SMS Workspace
             </h1>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Sign in to launch your own isolated workspace with verified voices, dedicated phone numbers, and live calling.
+              Sign in to access your dedicated phone numbers, verified voices, live calling, and SMS messaging.
             </p>
           </div>
 
           {!isSupabaseConfigured && (
             <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
-              Supabase login is waiting for configuration. Set{' '}
-              <span className="font-mono">VITE_SUPABASE_URL</span> and{' '}
-              <span className="font-mono">VITE_SUPABASE_ANON_KEY</span> in your environment.
+              Sign-in is temporarily unavailable while workspace services finish starting. Please try again in a moment.
             </p>
           )}
 
@@ -1584,7 +1582,7 @@ export default function App() {
           </button>
 
           <p className="text-xs text-slate-500">
-            Every account gets its own private database, switchable voice clones, and phone numbers.
+            Every account includes private contacts, dedicated numbers, and full call &amp; SMS history.
           </p>
         </div>
       </div>
@@ -1594,34 +1592,20 @@ export default function App() {
   if (accessState === 'migrations_needed') {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 space-y-5">
           <div className="space-y-1.5">
-            <h1 className="text-xl font-semibold text-slate-900">Supabase Database Setup Required</h1>
-            <p className="text-sm text-slate-600">
-              Signed in as <span className="font-mono text-slate-900">{user.email}</span>. {migrationMessage}
+            <h1 className="text-xl font-semibold text-slate-900">Workspace Service Initializing</h1>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Signed in as <span className="font-medium text-slate-900">{user.email}</span>. We are finishing setup for workspace services. Please wait a moment and try again.
             </p>
           </div>
-          {migrationMissing.length > 0 && (
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-700 space-y-1">
-              <p className="font-semibold text-slate-900">Missing items:</p>
-              <ul className="list-disc pl-4 space-y-0.5 font-mono">
-                {migrationMissing.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-              <p className="pt-2 text-slate-600">
-                Run SQL migrations <span className="font-mono">001</span> through{' '}
-                <span className="font-mono">005_strict_user_isolation_and_signalwire.sql</span> in your Supabase SQL Editor.
-              </p>
-            </div>
-          )}
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setSessionRefreshKey((k) => k + 1)}
               className="h-10 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
             >
-              Re-check Database
+              Try Again
             </button>
             <button
               type="button"
@@ -1939,15 +1923,9 @@ export default function App() {
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
                 <div className="space-y-1 text-xs text-amber-950">
-                  <p className="font-semibold text-sm">
-                    Workspace Approval Required Before Live Calling, SMS, or Purchasing Numbers
-                  </p>
-                  <p>
-                    Workspace ID: <span className="font-mono font-semibold">{activeWorkspaceId}</span> ·
-                    You can upload and verify your voice right now. Approve this workspace in your Supabase SQL editor to unlock calling &amp; SMS:
-                  </p>
-                  <p className="font-mono bg-white/80 border border-amber-200 rounded px-2.5 py-1 text-[11px] break-all">
-                    UPDATE public.workspaces SET approved = true, approval_status = &apos;approved&apos; WHERE id = &apos;{activeWorkspaceId}&apos;;
+                  <p className="font-semibold text-sm">Account Activation Pending</p>
+                  <p className="leading-relaxed">
+                    Your workspace is awaiting activation before live calling, SMS, and phone number purchases are unlocked. You can set up your voice profile and contacts right away.
                   </p>
                 </div>
               </div>
@@ -1956,7 +1934,7 @@ export default function App() {
                 onClick={() => void fetchWorkspaceData()}
                 className="h-8 px-3 text-xs font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg shrink-0"
               >
-                Re-check Approval
+                Check Status
               </button>
             </div>
           )}

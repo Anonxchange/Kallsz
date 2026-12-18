@@ -225,7 +225,7 @@ export async function checkSupabaseMigrations(): Promise<MigrationCheckResult> {
       migrationFilesPresent: { schema001, additions002, rls003, wallets004 },
       schemaReady: false,
       missingItems: ['VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY', ...missingItems],
-      message: 'Supabase credentials (VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) are not configured yet.',
+      message: 'Workspace authentication service is initializing. Please try again shortly.',
     };
   }
 
@@ -284,8 +284,8 @@ export async function checkSupabaseMigrations(): Promise<MigrationCheckResult> {
       schemaReady,
       missingItems,
       message: schemaReady
-        ? 'Supabase database migrations verified.'
-        : 'Run supabase/migrations/001_kall_schema.sql, 002_kall_additions.sql, 003_user_rls_without_secret_key.sql, and 004_user_wallets_and_owned_numbers.sql in your Supabase SQL Editor first.',
+        ? 'Workspace database ready.'
+        : 'Workspace database setup is still initializing. Please try again in a moment.',
     };
   } catch (err) {
     return {

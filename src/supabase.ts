@@ -55,7 +55,7 @@ export function mapSupabaseSessionUser(session: Session | null): AuthUser | null
 
 export async function getSupabaseAccessToken(): Promise<string> {
   if (!supabase) {
-    throw new Error('Supabase frontend config (VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) is missing.');
+    throw new Error('Authentication service is temporarily unavailable. Please try again shortly.');
   }
   const { data, error } = await supabase.auth.getSession();
   if (error || !data.session?.access_token) {
@@ -66,9 +66,7 @@ export async function getSupabaseAccessToken(): Promise<string> {
 
 export async function signInWithGoogle(): Promise<void> {
   if (!supabase) {
-    throw new Error(
-      'Supabase login is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-    );
+    throw new Error('Sign-in service is temporarily unavailable. Please try again shortly.');
   }
 
   const inIframe = (() => {
@@ -176,9 +174,7 @@ export async function signInWithGoogle(): Promise<void> {
 
 export async function signInWithEmail(email: string, password: string): Promise<void> {
   if (!supabase) {
-    throw new Error(
-      'Supabase login is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-    );
+    throw new Error('Sign-in service is temporarily unavailable. Please try again shortly.');
   }
   const { error } = await supabase.auth.signInWithPassword({
     email: email.trim(),
@@ -193,9 +189,7 @@ export async function signUpWithEmail(
   fullName?: string,
 ): Promise<{ needsEmailConfirmation: boolean }> {
   if (!supabase) {
-    throw new Error(
-      'Supabase login is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-    );
+    throw new Error('Sign-up service is temporarily unavailable. Please try again shortly.');
   }
   const trimmedName = (fullName || '').trim();
   const { data, error } = await supabase.auth.signUp({

@@ -641,7 +641,7 @@ async function persistInboundSmsToDb(params: {
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!isSupabaseServerConfigured()) {
     res.status(503).json({
-      error: 'Supabase configuration (VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) is missing.',
+      error: 'Authentication service is temporarily unavailable. Please try again shortly.',
     });
     return;
   }
@@ -817,13 +817,13 @@ async function diagnoseSignalWireAuthError(
   capability: 'voice' | 'sms',
 ): Promise<string> {
   if (sw.invalidSpaceHost) {
-    return `Call Server 3 space URL (${sw.spaceHost}) must use your dedicated space hostname rather than a root portal host.`;
+    return 'Call Server connection host is misconfigured. Please contact your administrator.';
   }
   if (sw.isPersonalAccessToken) {
-    return 'Call Server 3 API token must be a Project API Token (PT... or swapi_...) with Voice, Calling, Messaging, and Numbers permissions enabled.';
+    return 'Call Server API credentials are not authorized for Voice, Calling, Messaging, and Numbers.';
   }
   if (sw.invalidProjectIdFormat) {
-    return 'Call Server 3 Project ID must be a valid project UUID.';
+    return 'Call Server project configuration is invalid. Please contact your administrator.';
   }
 
   const authHeader = `Basic ${Buffer.from(`${sw.projectId}:${sw.apiToken}`).toString('base64')}`;
@@ -836,18 +836,18 @@ async function diagnoseSignalWireAuthError(
       },
     );
     if (acctResp.ok) {
-      return `Call Server 3 connected to ${sw.spaceHost}, but rejected ${capability === 'voice' ? 'outbound calling' : 'SMS messaging'}. Verify Voice, Calling, Messaging, and Numbers permissions are enabled on your token.`;
+      return `Call Server connected, but rejected ${capability === 'voice' ? 'outbound calling' : 'SMS messaging'}. Verify calling and messaging permissions are enabled.`;
     }
     if (acctResp.status === 404) {
-      return `Call Server 3 space ${sw.spaceHost} responded, but Project ID ${sw.projectId.slice(0, 8)}… was not found there (404).`;
+      return 'Call Server responded, but the configured account was not found (404).';
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'network error';
-    return `Could not reach Call Server 3 host ${sw.spaceHost}: ${msg}.`;
+    return `Could not reach Call Server: ${msg}.`;
   }
 
   const detail = rawErrText.trim() || 'Unauthorized';
-  return `Call Server 3 rejected the credentials on ${sw.spaceHost} (${detail}). Verify your space host, Project ID, and Project API Token permissions.`;
+  return `Call Server rejected the credentials (${detail}). Please contact your administrator.`;
 }
 
 interface LamlCallConfig {
@@ -2570,6 +2570,12 @@ interface BrowserLiveSession {
   dgWaitSpokenAt: number;
   lastDeepgramSpokenNorm: string;
   lastDeepgramSpokenAt: number;
+  recentSpokenUtterances: Array<{
+    norm: string;
+    words: string[];
+    spokenAt: number;
+    playbackEndAt: number;
+  }>;
   dgKeepAliveTimer: ReturnType<typeof setInterval> | null;
   dgFlushTimer: ReturnType<typeof setTimeout> | null;
   dgFinalWaitTimer: ReturnType<typeof setTimeout> | null;
@@ -2640,6 +2646,80 @@ function shouldSuppressCallerReturn(callSid: string, rawMulaw?: Buffer): boolean
       return false;
     }
     return true;
+  }
+  return false;
+}
+
+function isLikelyEchoOrDuplicateSpeech(
+  candidateNorm: string,
+  recent: BrowserLiveSession['recentSpokenUtterances'],
+  now: number,
+  ttsInFlight: boolean,
+): boolean {
+  // Prune stale entries well past playback tail
+  while (recent.length > 0 && now > recent[0].playbackEndAt + 4500 && now - recent[0].spokenAt > 6000) {
+    recent.shift();
+  }
+  if (!candidateNorm || recent.length === 0) return false;
+  const candWords = candidateNorm.split(' ').filter(Boolean);
+  if (candWords.length === 0) return false;
+
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const entry = recent[i];
+    const inActivePlaybackEchoWindow = ttsInFlight || now <= entry.playbackEndAt + 1900;
+    const inRecentCommitWindow = now <= entry.playbackEndAt + 3200 && now - entry.spokenAt <= 4500;
+    if (!inActivePlaybackEchoWindow && !inRecentCommitWindow) continue;
+
+    if (candidateNorm === entry.norm) {
+      if (inActivePlaybackEchoWindow || candWords.length >= 2) {
+        return true;
+      }
+      continue;
+    }
+
+    if (inActivePlaybackEchoWindow) {
+      if (
+        candWords.length >= 2 &&
+        (entry.norm.includes(candidateNorm) || candidateNorm.includes(entry.norm))
+      ) {
+        return true;
+      }
+      if (
+        candWords.length === 1 &&
+        candWords[0].length >= 3 &&
+        entry.words.length <= 3 &&
+        entry.words.includes(candWords[0])
+      ) {
+        return true;
+      }
+    }
+
+    if (candWords.length >= 2 && entry.words.length >= 2) {
+      const entryCounts = new Map<string, number>();
+      for (const w of entry.words) {
+        entryCounts.set(w, (entryCounts.get(w) || 0) + 1);
+      }
+      let overlap = 0;
+      for (const w of candWords) {
+        const rem = entryCounts.get(w) || 0;
+        if (rem > 0) {
+          overlap += 1;
+          entryCounts.set(w, rem - 1);
+        }
+      }
+      const candRatio = overlap / candWords.length;
+      const minRatio = overlap / Math.min(candWords.length, entry.words.length);
+      if (inActivePlaybackEchoWindow && (candRatio >= 0.7 || (overlap >= 3 && minRatio >= 0.72))) {
+        return true;
+      }
+      if (
+        inRecentCommitWindow &&
+        candWords.length >= 3 &&
+        overlap / Math.max(candWords.length, entry.words.length) >= 0.8
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -5608,7 +5688,7 @@ async function startServer() {
     async (req: AuthedWorkspaceRequest, res) => {
       const requested = normalizeTelephonyProviderChoice((req.body as { provider?: unknown })?.provider);
       if (requested && requested !== 'signalwire') {
-        res.status(400).json({ error: 'Only SignalWire is supported for phone numbers and calling.' });
+        res.status(400).json({ error: 'Only Call Server is supported for phone numbers and calling.' });
         return;
       }
       const provider: TelephonyCarrier = 'signalwire';
@@ -6647,12 +6727,12 @@ async function startServer() {
         };
 
         if (telephonyProvider !== undefined && !normalizeTelephonyProviderChoice(telephonyProvider)) {
-          res.status(400).json({ error: 'Invalid telephonyProvider. SignalWire is required.' });
+          res.status(400).json({ error: 'Invalid telephony provider. Call Server is required.' });
           return;
         }
         const requestedTelephony = normalizeTelephonyProviderChoice(telephonyProvider);
         if (!previewOnly && requestedTelephony && requestedTelephony !== 'signalwire') {
-          res.status(400).json({ error: 'All phone numbers and calls must use SignalWire.' });
+          res.status(400).json({ error: 'All phone numbers and calls must use Call Server.' });
           return;
         }
         const baseUrl = getBaseUrl(req);
@@ -6662,7 +6742,7 @@ async function startServer() {
             ? fromNumber.trim()
             : '';
 
-        // Enforce per-user owned SignalWire phone numbers AND prepaid balance for real PSTN calls
+        // Enforce per-user owned Call Server phone numbers AND prepaid balance for real PSTN calls
         const safeVoiceModeEarly = voiceMode === 'scripted-tts' ? 'scripted-tts' : 'cloned-live';
         let preCallWalletBalanceCents = 0;
         let maxAllowedCallSeconds = 0;
@@ -6678,7 +6758,7 @@ async function startServer() {
             res.status(ownedRes.statusCode || 422).json({
               error:
                 ownedRes.error ||
-                'Purchase your own SignalWire phone number under Numbers & Balance before placing calls.',
+                'Purchase your own Call Server phone number under Numbers & Balance before placing calls.',
               requiresOwnedNumber: true,
             });
             return;
@@ -6779,7 +6859,7 @@ async function startServer() {
           }
           if (targetProvider === 'signalwire' && !hasValidCustomFrom) {
             res.status(422).json({
-              error: 'Purchase your own SignalWire phone number under Numbers & Balance before placing calls.',
+              error: 'Purchase your own Call Server phone number under Numbers & Balance before placing calls.',
               requiresOwnedNumber: true,
             });
             return;
@@ -7969,7 +8049,7 @@ async function startServer() {
     requireWorkspaceAccess({ requireApproved: true }),
     (_req: AuthedWorkspaceRequest, res) => {
       res.status(410).json({
-        error: 'Simulated test inbound calls are disabled in production. Call your owned SignalWire number directly to receive live inbound calls.',
+        error: 'Simulated test inbound calls are disabled in production. Call your owned Call Server number directly to receive live inbound calls.',
       });
     },
   );
@@ -8056,19 +8136,19 @@ async function startServer() {
           telephonyProvider?: string;
         };
         if (telephonyProvider !== undefined && !normalizeTelephonyProviderChoice(telephonyProvider)) {
-          res.status(400).json({ error: 'Invalid telephonyProvider. SignalWire is required.' });
+          res.status(400).json({ error: 'Invalid telephonyProvider. Call Server is required.' });
           return;
         }
         const requestedTelephony = normalizeTelephonyProviderChoice(telephonyProvider);
         if (requestedTelephony && requestedTelephony !== 'signalwire') {
-          res.status(400).json({ error: 'All phone numbers and SMS must use SignalWire.' });
+          res.status(400).json({ error: 'All phone numbers and SMS must use Call Server.' });
           return;
         }
         const effectiveRequestedTelephony: TelephonyCarrier = 'signalwire';
         let requestedFromRaw =
           typeof fromNumber === 'string' && fromNumber.trim() ? fromNumber.trim() : '';
 
-        // Enforce per-user owned SignalWire phone numbers for outbound SMS
+        // Enforce per-user owned Call Server phone numbers for outbound SMS
         if (isSupabaseServerConfigured() && req.workspace?.id && req.user?.uid) {
           const ownedRes = await resolveUserOwnedNumber({
             workspaceId: req.workspace.id,
@@ -8081,7 +8161,7 @@ async function startServer() {
             res.status(ownedRes.statusCode || 422).json({
               error:
                 ownedRes.error ||
-                'Purchase your own SignalWire phone number under Numbers & Balance before sending SMS.',
+                'Purchase your own Call Server phone number under Numbers & Balance before sending SMS.',
               requiresOwnedNumber: true,
             });
             return;
@@ -8182,7 +8262,7 @@ async function startServer() {
         }
         if (targetProvider === 'signalwire' && !hasValidCustomFrom) {
           res.status(422).json({
-            error: 'Purchase your own SignalWire phone number under Numbers & Balance before sending SMS.',
+            error: 'Purchase your own Call Server phone number under Numbers & Balance before sending SMS.',
             requiresOwnedNumber: true,
           });
           return;
@@ -8408,7 +8488,7 @@ async function startServer() {
 
         res.status(422).json({
           error:
-            'SignalWire SMS is not configured or you do not have an active SignalWire number yet. Purchase a SignalWire number under Numbers & Balance first.',
+            'Call Server SMS is not configured or you do not have an active Call Server number yet. Purchase a Call Server number under Numbers & Balance first.',
         });
       } catch (err) {
         console.error('SMS send error:', err);
@@ -8455,7 +8535,7 @@ async function startServer() {
 
         const sw = getSignalWireConfig();
         if (!sw.projectId || !sw.apiToken || !sw.spaceHost) {
-          res.status(422).json({ error: 'SignalWire SMS credentials are not configured.' });
+          res.status(422).json({ error: 'Call Server SMS credentials are not configured.' });
           return;
         }
 
@@ -8469,7 +8549,7 @@ async function startServer() {
           res.status(ownedResolution.statusCode || 422).json({
             error:
               ownedResolution.error ||
-              'Purchase your own SignalWire phone number under Numbers & Balance before retrying SMS.',
+              'Purchase your own Call Server phone number under Numbers & Balance before retrying SMS.',
           });
           return;
         }
@@ -8812,7 +8892,7 @@ async function startServer() {
     try {
       const requestedProvider = normalizeTelephonyProviderChoice(req.query.provider);
       if (req.query.provider && requestedProvider !== 'signalwire') {
-        res.status(400).json({ error: 'Only SignalWire phone numbers are supported.' });
+        res.status(400).json({ error: 'Only Call Server phone numbers are supported.' });
         return;
       }
       const carrier = 'signalwire' as TelephonyCarrier;
@@ -9247,7 +9327,7 @@ async function startServer() {
                 provider: 'signalwire',
                 country,
                 results: [],
-                message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers are currently available on SignalWire for this search. Verify that international numbers and ${COUNTRY_LABELS[country] || country} geographic permissions are enabled in your SignalWire Space.`,
+                message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers are currently available on Call Server for this search. Verify that international numbers and ${COUNTRY_LABELS[country] || country} geographic permissions are enabled on your Call Server account.`,
               });
               return;
             }
@@ -9302,7 +9382,7 @@ async function startServer() {
             provider: 'signalwire',
             country,
             results: [],
-            message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers were returned by SignalWire${cleanedIntlArea ? ` for area code ${cleanedIntlArea}` : ''}. Try clearing filters, or enable ${COUNTRY_LABELS[country] || country} international inventory in your SignalWire Space.`,
+            message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers were returned by Call Server${cleanedIntlArea ? ` for area code ${cleanedIntlArea}` : ''}. Try clearing filters, or enable ${COUNTRY_LABELS[country] || country} international inventory on your Call Server account.`,
           });
           return;
         }
@@ -9334,7 +9414,7 @@ async function startServer() {
           return;
         }
         if (provider !== undefined && normalizeTelephonyProviderChoice(provider) !== 'signalwire') {
-          res.status(400).json({ error: 'All phone numbers must be purchased through SignalWire.' });
+          res.status(400).json({ error: 'All phone numbers must be purchased through Call Server.' });
           return;
         }
         const chosenProvider = 'signalwire' as TelephonyCarrier;
@@ -9392,7 +9472,7 @@ async function startServer() {
             eventType: 'number_purchase',
             provider: chosenProvider,
             referenceId: cleanedPhone,
-            description: `Purchased SignalWire number ${cleanedPhone}`,
+            description: `Purchased Call Server number ${cleanedPhone}`,
             metadata: { phoneNumber: cleanedPhone, provider: chosenProvider },
             allowPartialClamp: false,
             explicitAccessToken: req.accessToken,
@@ -11209,6 +11289,7 @@ export class ErrorOverlay {}
         dgWaitSpokenAt: 0,
         lastDeepgramSpokenNorm: '',
         lastDeepgramSpokenAt: 0,
+        recentSpokenUtterances: [],
         dgKeepAliveTimer: null,
         dgFlushTimer: null,
         dgFinalWaitTimer: null,
@@ -11326,7 +11407,7 @@ export class ErrorOverlay {}
 
       const flushTranscriptToVoice = async (
         forcedText?: string,
-        opts?: { continueTurn?: boolean },
+        opts?: { continueTurn?: boolean; manualTyped?: boolean },
       ) => {
         if (sessionObj.flushTimer) {
           clearTimeout(sessionObj.flushTimer);
@@ -11420,6 +11501,37 @@ export class ErrorOverlay {}
           }
         }
 
+        const spokenNorm = normalizeTranscriptWords(phrase);
+        let recentEntry: BrowserLiveSession['recentSpokenUtterances'][number] | null = null;
+        if (!opts?.manualTyped && spokenNorm) {
+          const nowMs = Date.now();
+          if (
+            isLikelyEchoOrDuplicateSpeech(
+              spokenNorm,
+              sessionObj.recentSpokenUtterances,
+              nowMs,
+              sessionObj.ttsInFlightCount > 0,
+            )
+          ) {
+            if (!opts?.continueTurn) {
+              sessionObj.cartesiaBridge?.finishActiveContext();
+              safeSend({ type: 'interim_transcript', text: '' });
+            }
+            return;
+          }
+          const estPlaybackMs = Math.max(1100, Math.min(18000, spokenNorm.length * 75 + 650));
+          recentEntry = {
+            norm: spokenNorm,
+            words: spokenNorm.split(' ').filter(Boolean),
+            spokenAt: nowMs,
+            playbackEndAt: nowMs + estPlaybackMs,
+          };
+          sessionObj.recentSpokenUtterances.push(recentEntry);
+          if (sessionObj.recentSpokenUtterances.length > 10) {
+            sessionObj.recentSpokenUtterances.shift();
+          }
+        }
+
         safeSend({ type: 'synthesizing', text: phrase });
         sessionObj.ttsInFlightCount += 1;
         const myEpoch = sessionObj.synthesisEpoch;
@@ -11428,6 +11540,7 @@ export class ErrorOverlay {}
           if (sessionObj.closed || myEpoch !== sessionObj.synthesisEpoch) return;
           const abortCtrl = new AbortController();
           sessionObj.activeTtsAbort = abortCtrl;
+          const synthStartedAt = Date.now();
           try {
             const result = await streamTextToCallAndBrowser({
               text: phrase,
@@ -11449,6 +11562,14 @@ export class ErrorOverlay {}
             if (result.aborted || abortCtrl.signal.aborted || myEpoch !== sessionObj.synthesisEpoch) {
               safeSend({ type: 'spoken', text: '', aborted: true, pacerRemainingMs: 0 });
               return;
+            }
+            if (recentEntry) {
+              const actualDurationMs = Math.max(400, result.audioDurationMs || 0);
+              recentEntry.playbackEndAt = Math.max(
+                recentEntry.playbackEndAt,
+                synthStartedAt + actualDurationMs + 450,
+                Date.now() + pacerRemainingMs + 350,
+              );
             }
             if (sessionObj.mode === 'pstn') {
               markOutboundEchoGuard(sessionObj.callSid, Math.max(220, pacerRemainingMs + 220));
@@ -11819,7 +11940,7 @@ export class ErrorOverlay {}
         if (
           norm &&
           norm === sessionObj.lastDeepgramSpokenNorm &&
-          Date.now() - sessionObj.lastDeepgramSpokenAt < 1200
+          Date.now() - sessionObj.lastDeepgramSpokenAt < 3000
         ) {
           if (!continueTurn) {
             safeSend({ type: 'interim_transcript', text: '' });
@@ -12100,7 +12221,7 @@ export class ErrorOverlay {}
               });
 
               if (sessionObj.dgWaitSpokenWords.length > 0) {
-                if (Date.now() - sessionObj.dgWaitSpokenAt >= 1200) {
+                if (Date.now() - sessionObj.dgWaitSpokenAt >= 3500) {
                   sessionObj.dgWaitSpokenWords = [];
                 } else if (cleanTurnText) {
                   cleanTurnText = sanitizeTranscriptPhrase(
@@ -12221,7 +12342,7 @@ export class ErrorOverlay {}
 
               sessionObj.latestInterimText = '';
               if (sessionObj.dgWaitSpokenWords.length > 0) {
-                if (Date.now() - sessionObj.dgWaitSpokenAt >= 1200) {
+                if (Date.now() - sessionObj.dgWaitSpokenAt >= 3500) {
                   sessionObj.dgWaitSpokenWords = [];
                 } else if (rawText) {
                   rawText = sanitizeTranscriptPhrase(
@@ -12814,12 +12935,16 @@ export class ErrorOverlay {}
               sessionObj.dgTurnLastTranscript = '';
               if (pendingCombined) {
                 const norm = normalizeTranscriptWords(pendingCombined);
-                if (norm && sessionObj.dgTier === 'flux') {
-                  sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
-                    sessionObj.dgTurnConsumedNorm
-                      ? `${sessionObj.dgTurnConsumedNorm} ${norm}`
-                      : norm,
-                  );
+                if (norm) {
+                  sessionObj.dgWaitSpokenWords = norm.split(' ').filter(Boolean);
+                  sessionObj.dgWaitSpokenAt = Date.now();
+                  if (sessionObj.dgTier === 'flux') {
+                    sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
+                      sessionObj.dgTurnConsumedNorm
+                        ? `${sessionObj.dgTurnConsumedNorm} ${norm}`
+                        : norm,
+                    );
+                  }
                 }
                 sessionObj.dgFinalBuffer = pendingCombined;
                 // Do not blacklist dgFluxTurnIndex here — new speech may already belong to the next turn
@@ -13200,7 +13325,7 @@ export class ErrorOverlay {}
 
           if (msg.type === 'flush_phrase') {
             if (msg.text) {
-              await flushTranscriptToVoice(msg.text);
+              await flushTranscriptToVoice(msg.text, { manualTyped: true });
               return;
             }
             if (
@@ -13274,7 +13399,7 @@ export class ErrorOverlay {}
                   if (
                     norm &&
                     norm === sessionObj.lastDeepgramSpokenNorm &&
-                    Date.now() - sessionObj.lastDeepgramSpokenAt < 1200
+                    Date.now() - sessionObj.lastDeepgramSpokenAt < 3000
                   ) {
                     sessionObj.cartesiaBridge?.finishActiveContext();
                     flushTwilioStreamTail(sessionObj.callSid);
@@ -13378,7 +13503,7 @@ export class ErrorOverlay {}
           }
 
           if (msg.type === 'speak_text' && msg.text) {
-            await flushTranscriptToVoice(msg.text);
+            await flushTranscriptToVoice(msg.text, { manualTyped: true });
             return;
           }
 

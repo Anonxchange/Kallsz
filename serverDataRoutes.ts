@@ -1285,7 +1285,7 @@ export function registerSupabaseDataRoutes(
         const phoneNumber = (body.phoneNumber || '').trim();
         const requestedProvider = String(body.provider || 'signalwire').trim().toLowerCase();
         if (requestedProvider !== 'signalwire') {
-          res.status(400).json({ error: 'Only SignalWire phone numbers can be imported.' });
+          res.status(400).json({ error: 'Only Call Server phone numbers can be imported.' });
           return;
         }
         const provider = 'signalwire';
@@ -1304,7 +1304,7 @@ export function registerSupabaseDataRoutes(
         const targetOwnerId = req.user!.uid;
         if (existing?.length && existing[0].owner_user_id && existing[0].owner_user_id !== targetOwnerId) {
           res.status(409).json({
-            error: 'This SignalWire phone number is already active and owned by another user.',
+            error: 'This Call Server phone number is already active and owned by another user.',
           });
           return;
         }
@@ -1763,6 +1763,115 @@ export function registerSupabaseDataRoutes(
       } catch (err) {
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Failed to seed sample workspace records.',
+        });
+      }
+    },
+  );
+
+  // Server-side paginated & calendar-date-filtered Call History (25 per page default, supports old history)
+  app.get(
+    '/api/calls/history',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res: Response) => {
+      try {
+        const admin = getSupabaseAdmin();
+        const wsId = req.workspace!.id;
+        const userId = req.user!.uid;
+
+        const rawPage = Number(req.query.page ?? 1);
+        const rawPageSize = Number(req.query.pageSize ?? 25);
+        const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+        const pageSize = Number.isFinite(rawPageSize)
+          ? Math.min(100, Math.max(5, Math.floor(rawPageSize)))
+          : 25;
+
+        const fromDateRaw = typeof req.query.fromDate === 'string' ? req.query.fromDate.trim() : '';
+        const toDateRaw = typeof req.query.toDate === 'string' ? req.query.toDate.trim() : '';
+        const filterRaw = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
+        const searchRaw = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 80) : '';
+        const rawTzOffset = Number(req.query.tzOffsetMin ?? 0);
+        const tzOffsetMin =
+          Number.isFinite(rawTzOffset) && Math.abs(rawTzOffset) <= 840 ? Math.round(rawTzOffset) : 0;
+
+        const parseLocalDateBoundary = (ymd: string, endOfDay: boolean): string | null => {
+          const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+          if (!m) return null;
+          const year = Number(m[1]);
+          const month = Number(m[2]) - 1;
+          const day = Number(m[3]);
+          // JS Date.getTimezoneOffset() returns UTC - local in minutes (e.g. UTC-8 -> +480)
+          const utcMs =
+            Date.UTC(
+              year,
+              month,
+              day,
+              endOfDay ? 23 : 0,
+              endOfDay ? 59 : 0,
+              endOfDay ? 59 : 0,
+              endOfDay ? 999 : 0,
+            ) +
+            tzOffsetMin * 60_000;
+          const dt = new Date(utcMs);
+          return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+        };
+
+        let query = admin
+          .from('call_logs')
+          .select('*', { count: 'exact' })
+          .eq('workspace_id', wsId)
+          .eq('user_id', userId);
+
+        if (filterRaw === 'pstn') {
+          query = query.neq('telephony_provider', 'browser-audio');
+        } else if (filterRaw === 'local-preview') {
+          query = query.eq('telephony_provider', 'browser-audio');
+        }
+
+        const fromIso = fromDateRaw ? parseLocalDateBoundary(fromDateRaw, false) : null;
+        const toIso = toDateRaw ? parseLocalDateBoundary(toDateRaw, true) : null;
+        if (fromIso) {
+          query = query.gte('created_at', fromIso);
+        }
+        if (toIso) {
+          query = query.lte('created_at', toIso);
+        }
+
+        if (searchRaw) {
+          // Strip PostgREST filter control characters before building safe ilike pattern
+          const safeTerm = searchRaw.replace(/[,()%*\\]/g, '').trim();
+          if (safeTerm) {
+            const pattern = `%${safeTerm}%`;
+            query = query.or(
+              `contact_phone.ilike.${pattern},contact_name.ilike.${pattern},script_text.ilike.${pattern},staff_name.ilike.${pattern}`,
+            );
+          }
+        }
+
+        const rangeStart = (page - 1) * pageSize;
+        const rangeEnd = rangeStart + pageSize - 1;
+
+        const { data, count, error } = await query
+          .order('created_at', { ascending: false })
+          .range(rangeStart, rangeEnd);
+
+        if (error) {
+          res.status(400).json({ error: error.message || 'Could not load call history.' });
+          return;
+        }
+
+        const totalCount = typeof count === 'number' ? count : (data?.length || 0);
+        const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+        res.json({
+          calls: (data || []).map((row) => mapCallRow(row as Record<string, unknown>)),
+          totalCount,
+          page,
+          pageSize,
+          totalPages,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to load call history.',
         });
       }
     },

@@ -149,16 +149,16 @@ export function StackCostPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-medium text-slate-500">Routing Server</p>
             <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-slate-100 text-slate-800">
-              SignalWire Only
+              Call Server
             </span>
           </div>
           <p className="text-lg font-semibold text-slate-900">
             {providerStatus?.signalwireConfigured
-              ? 'SignalWire (Connected)'
-              : 'SignalWire (setup required)'}
+              ? 'Call Server (Connected)'
+              : 'Call Server (setup required)'}
           </p>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Call Server 3 (SignalWire):{' '}
+            Call Server:{' '}
             {providerStatus?.signalwireConfigured
               ? 'Ready · Dedicated number required per account (buy under Numbers & Balance)'
               : 'Not set'}
@@ -261,11 +261,11 @@ export function StackCostPanel({
                       res.ok
                         ? {
                             tone: 'ok',
-                            text: res.message || 'Call Server 3 credentials verified.',
+                            text: res.message || 'Call Server credentials verified.',
                           }
                         : {
                             tone: 'err',
-                            text: res.error || 'Call Server 3 authentication failed.',
+                            text: res.error || 'Call Server authentication failed.',
                           },
                     );
                   } finally {
@@ -274,7 +274,7 @@ export function StackCostPanel({
                 }}
                 className="px-2.5 py-1 text-[11px] font-medium bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50 rounded-md transition-colors"
               >
-                {verifyingSignalwire ? 'Verifying Server 3...' : 'Verify Call Server 3'}
+                {verifyingSignalwire ? 'Verifying Call Server...' : 'Verify Call Server'}
               </button>
               {signalwireVerifyMsg && (
                 <p
