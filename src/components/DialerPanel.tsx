@@ -2667,16 +2667,22 @@ export function DialerPanel({
         const isHeadset = headsetModeRef.current;
 
         // Avoid feeding quiet speaker bleed back into laptop mic while still letting direct speech/laughter through
+        const audioElPlaying = Boolean(
+          audioRef.current &&
+            !audioRef.current.paused &&
+            !audioRef.current.ended &&
+            audioRef.current.readyState >= 2,
+        );
         const speakerDuckActive =
           !isPttMode &&
           !isHeadset &&
           (call.mode === 'local-preview' || monitorSelfPstnRef.current) &&
           (now < speakerDuckUntilRef.current ||
             (call.mode === 'local-preview' &&
-              (now < previewDuckUntilRef.current || Boolean(audioRef.current && !audioRef.current.paused))));
+              (now < previewDuckUntilRef.current || audioElPlaying)));
         const clearDirectSpeechDuringDuck = session.sileroReady
-          ? session.sileroProb >= 0.72 && rms >= Math.max(0.006, session.noiseFloor * 2.5)
-          : rms >= Math.max(0.008, session.noiseFloor * 3.0);
+          ? session.sileroProb >= 0.62 && rms >= Math.max(0.004, session.noiseFloor * 2.0)
+          : rms >= Math.max(0.006, session.noiseFloor * 2.4);
 
         if (speakerDuckActive && !clearDirectSpeechDuringDuck) {
           updateMicLevelMeter(0);

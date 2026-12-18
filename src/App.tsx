@@ -1051,7 +1051,7 @@ export default function App() {
       },
       body: JSON.stringify({
         fromPhone: sampleContact?.phone || '+15552104821',
-        toPhone: workspace?.phoneNumber || providerStatus?.fromNumber || 'Workspace Line',
+        toPhone: workspace?.phoneNumber || 'Workspace Line',
       }),
     });
   };

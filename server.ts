@@ -725,12 +725,12 @@ function getSignalWireConfig(): {
   if (spaceHost && !spaceHost.includes('.')) {
     spaceHost = `${spaceHost}.signalwire.com`;
   }
-  const fromNumber = stripWrappingQuotes(process.env.SIGNALWIRE_FROM_NUMBER || '');
+  // Dedicated per-user numbers only: never expose or fall back to a shared default SignalWire number.
+  const fromNumber = '';
   const missing: string[] = [];
   if (!projectId) missing.push('SIGNALWIRE_PROJECT_ID');
   if (!apiToken) missing.push('SIGNALWIRE_API_TOKEN');
   if (!spaceHost) missing.push('SIGNALWIRE_SPACE_URL');
-  if (!fromNumber) missing.push('SIGNALWIRE_FROM_NUMBER');
   const isPersonalAccessToken = /^(swpat_|pat_)/i.test(apiToken);
   const invalidSpaceHost =
     spaceHost === 'app.signalwire.com' ||
@@ -738,7 +738,9 @@ function getSignalWireConfig(): {
     spaceHost === 'signalwire.com';
   const invalidProjectIdFormat = Boolean(projectId) && !UUID_REGEX.test(projectId);
   return {
-    configured: Boolean(projectId && apiToken && spaceHost && fromNumber),
+    configured: Boolean(
+      projectId && apiToken && spaceHost && !invalidSpaceHost && !invalidProjectIdFormat,
+    ),
     projectId,
     apiToken,
     spaceHost,
@@ -883,7 +885,7 @@ function getLamlCallConfig(callSid?: string): LamlCallConfig | null {
       authToken: sw.apiToken,
       authHeader: `Basic ${Buffer.from(`${sw.projectId}:${sw.apiToken}`).toString('base64')}`,
       accountsBaseUrl: `https://${sw.spaceHost}/api/laml/2010-04-01/Accounts/${encodeURIComponent(sw.projectId)}`,
-      fromNumber: toE164Phone(sw.fromNumber) || sw.fromNumber,
+      fromNumber: '',
     };
   }
 
@@ -924,7 +926,7 @@ function getLamlCallConfig(callSid?: string): LamlCallConfig | null {
         authToken: sw.apiToken,
         authHeader: `Basic ${Buffer.from(`${sw.projectId}:${sw.apiToken}`).toString('base64')}`,
         accountsBaseUrl: `https://${sw.spaceHost}/api/laml/2010-04-01/Accounts/${encodeURIComponent(sw.projectId)}`,
-        fromNumber: toE164Phone(sw.fromNumber) || sw.fromNumber,
+        fromNumber: '',
       };
     }
   }
@@ -1032,13 +1034,16 @@ async function resolveCarrierFromNumber(
   carrier: TelephonyCarrier,
   requestedFromE164: string,
 ): Promise<string> {
-  const sw = getSignalWireConfig();
+  // Call Server 3 (SignalWire) strictly requires a user's own purchased number —
+  // never fall back to a shared env default or another user's number in the SignalWire project.
+  if (carrier === 'signalwire') {
+    return requestedFromE164 || '';
+  }
+
   const envFrom =
     carrier === 'telnyx'
       ? toE164Phone(process.env.TELNYX_FROM_NUMBER || '')
-      : carrier === 'twilio'
-        ? toE164Phone(process.env.TWILIO_FROM_NUMBER || '')
-        : toE164Phone(sw.fromNumber || '');
+      : toE164Phone(process.env.TWILIO_FROM_NUMBER || '');
 
   if (requestedFromE164 && envFrom && requestedFromE164 === envFrom) {
     return requestedFromE164;
@@ -1395,7 +1400,8 @@ function getProviderStatus(baseUrlOverride?: string, requestedProvider?: Telepho
   const numberForCarrier = (carrier: TelephonyCarrier | null): string => {
     if (carrier === 'telnyx') return process.env.TELNYX_FROM_NUMBER || '';
     if (carrier === 'twilio') return process.env.TWILIO_FROM_NUMBER || '';
-    if (carrier === 'signalwire') return sw.fromNumber || '';
+    // SignalWire accounts never receive a shared default number; users must buy their own.
+    if (carrier === 'signalwire') return '';
     return '';
   };
 
@@ -1418,7 +1424,7 @@ function getProviderStatus(baseUrlOverride?: string, requestedProvider?: Telepho
     telnyxConnectionError: cachedTelnyxConnection?.errorMessage || '',
     twilioConfigured: hasTwilio,
     signalwireConfigured: hasSignalwire,
-    signalwireFromNumber: sw.fromNumber,
+    signalwireFromNumber: '',
     signalwireMissingFields: sw.missing,
     telnyxFromNumber: process.env.TELNYX_FROM_NUMBER || '',
     twilioFromNumber: process.env.TWILIO_FROM_NUMBER || '',
@@ -2556,6 +2562,7 @@ interface BrowserLiveSession {
   dgFinalBuffer: string;
   dgFinalizePending: boolean;
   dgAudioSinceFlush: boolean;
+  dgLastAudioSentAt: number;
   dgWaitSpokenWords: string[];
   dgWaitSpokenAt: number;
   lastDeepgramSpokenNorm: string;
@@ -3400,6 +3407,7 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
     bytesSent: number;
     checkedHeader: boolean;
     settled: boolean;
+    firstByteTimer: ReturnType<typeof setTimeout> | null;
     safetyTimer: ReturnType<typeof setTimeout> | null;
     resolve: (res: { ok: boolean; bytesSent: number }) => void;
   }
@@ -3430,7 +3438,9 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
   const settleTurn = (turn: AuraTurn | undefined, ok: boolean, triggerEnd = false) => {
     if (!turn || turn.settled) return;
     turn.settled = true;
+    if (turn.firstByteTimer) clearTimeout(turn.firstByteTimer);
     if (turn.safetyTimer) clearTimeout(turn.safetyTimer);
+    turn.firstByteTimer = null;
     turn.safetyTimer = null;
     const idx = turnQueue.indexOf(turn);
     if (idx !== -1) turnQueue.splice(idx, 1);
@@ -3514,11 +3524,9 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
         pingTimer = setInterval(() => {
           if (socket.readyState === WebSocket.OPEN) {
             try {
-              if (turnQueue.length === 0) {
-                socket.send(JSON.stringify({ type: 'KeepAlive' }));
-              } else {
-                socket.ping();
-              }
+              // Deepgram /v1/speak does not support JSON KeepAlive frames (only STT /v1/listen does);
+              // sending {"type":"KeepAlive"} causes an error and closes the TTS socket after turn 1.
+              socket.ping();
             } catch {
               // ignore
             }
@@ -3545,6 +3553,10 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
             }
           }
           if (chunk.length > 0) {
+            if (turn.firstByteTimer) {
+              clearTimeout(turn.firstByteTimer);
+              turn.firstByteTimer = null;
+            }
             turn.bytesSent += chunk.length;
             turn.onChunk(chunk);
           }
@@ -3608,7 +3620,8 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
       }
     },
     sendClause: async ({ text, model, signal, onChunk, onEndTurn }) => {
-      if (closed || signal?.aborted || !model) return { ok: false, bytesSent: 0 };
+      const cleanClause = text.trim();
+      if (closed || signal?.aborted || !model || !cleanClause) return { ok: false, bytesSent: 0 };
       let socket = await ensureConnected(model);
       if ((!socket || socket.readyState !== WebSocket.OPEN) && !closed && !signal?.aborted) {
         closeSocketOnly();
@@ -3625,6 +3638,7 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
           bytesSent: 0,
           checkedHeader: false,
           settled: false,
+          firstByteTimer: null,
           safetyTimer: null,
           resolve: (res) => {
             signal?.removeEventListener('abort', onAbort);
@@ -3633,13 +3647,16 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
         };
 
         const onAbort = () => {
-          clearingPending += 1;
-          clearBarrierResetTimer();
-          clearResetTimer = setTimeout(() => {
-            clearingPending = 0;
-          }, 600);
+          const hadOpenSocket = Boolean(ws && ws.readyState === WebSocket.OPEN);
+          if (hadOpenSocket) {
+            clearingPending += 1;
+            clearBarrierResetTimer();
+            clearResetTimer = setTimeout(() => {
+              clearingPending = 0;
+            }, 600);
+          }
           settleTurn(turn, false, false);
-          if (ws && ws.readyState === WebSocket.OPEN) {
+          if (hadOpenSocket && ws) {
             try {
               ws.send(JSON.stringify({ type: 'Clear' }));
             } catch {
@@ -3649,6 +3666,15 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
+        // Fast first-byte watchdog: if a persistent Aura WS silently went stale between turns,
+        // recycle the socket after 2.5s so HTTP streaming takes over immediately instead of stalling 10s.
+        turn.firstByteTimer = setTimeout(() => {
+          if (!turn.settled && turn.bytesSent === 0) {
+            settleTurn(turn, false, false);
+            closeSocketOnly();
+          }
+        }, 2500);
+
         turn.safetyTimer = setTimeout(() => {
           settleTurn(turn, turn.bytesSent > 0, turn.bytesSent > 0);
         }, 10_000);
@@ -3656,7 +3682,7 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
         turnQueue.push(turn);
 
         try {
-          socket.send(JSON.stringify({ type: 'Speak', text: text.trim() }));
+          socket.send(JSON.stringify({ type: 'Speak', text: cleanClause }));
           socket.send(JSON.stringify({ type: 'Flush' }));
         } catch {
           settleTurn(turn, false, false);
@@ -3665,13 +3691,17 @@ function createDeepgramAuraLiveBridge(): DeepgramAuraLiveBridge {
       });
     },
     cancelActive: () => {
-      clearingPending += 1;
-      clearBarrierResetTimer();
-      clearResetTimer = setTimeout(() => {
-        clearingPending = 0;
-      }, 600);
+      const hadActive = turnQueue.length > 0;
+      const hadOpenSocket = Boolean(ws && ws.readyState === WebSocket.OPEN);
+      if (hadActive && hadOpenSocket) {
+        clearingPending += 1;
+        clearBarrierResetTimer();
+        clearResetTimer = setTimeout(() => {
+          clearingPending = 0;
+        }, 600);
+      }
       settleAllTurns(false, false);
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (hadActive && hadOpenSocket && ws) {
         try {
           ws.send(JSON.stringify({ type: 'Clear' }));
         } catch {
@@ -6738,16 +6768,16 @@ async function startServer() {
               !swCfgCheck.invalidSpaceHost &&
               !swCfgCheck.invalidProjectIdFormat,
           );
-          const signalwireReadyWithNumber = signalwireHasCredentials && Boolean(swCfgCheck.fromNumber || hasValidCustomFrom);
-          if (targetProvider === 'signalwire' && !signalwireReadyWithNumber) {
-            const swMissing = swCfgCheck.missing.filter(
-              (m) => !(hasValidCustomFrom && m === 'SIGNALWIRE_FROM_NUMBER'),
-            );
+          if (targetProvider === 'signalwire' && !signalwireHasCredentials) {
             res.status(422).json({
-              error:
-                swMissing.length > 0
-                  ? `Call Server 3 is missing ${swMissing.join(', ')}. Complete server credentials or switch Call Server.`
-                  : 'Call Server 3 requires an active phone number. Purchase one under Numbers & Balance first.',
+              error: `Call Server 3 is missing ${swCfgCheck.missing.join(', ')}. Complete server credentials first.`,
+            });
+            return;
+          }
+          if (targetProvider === 'signalwire' && !hasValidCustomFrom) {
+            res.status(422).json({
+              error: 'Purchase your own SignalWire phone number under Numbers & Balance before placing calls.',
+              requiresOwnedNumber: true,
             });
             return;
           }
@@ -8162,15 +8192,16 @@ async function startServer() {
             !swSmsCheck.invalidSpaceHost &&
             !swSmsCheck.invalidProjectIdFormat,
         );
-        if (targetProvider === 'signalwire' && !(swSmsCredentials && Boolean(swSmsCheck.fromNumber || hasValidCustomFrom))) {
-          const missing = swSmsCheck.missing.filter(
-            (m) => !(hasValidCustomFrom && m === 'SIGNALWIRE_FROM_NUMBER'),
-          );
+        if (targetProvider === 'signalwire' && !swSmsCredentials) {
           res.status(422).json({
-            error:
-              missing.length > 0
-                ? `Call Server 3 is missing ${missing.join(', ')}. Complete server credentials or switch Call Server.`
-                : 'Call Server 3 requires an active phone number. Purchase one under Numbers & Balance first.',
+            error: `Call Server 3 is missing ${swSmsCheck.missing.join(', ')}. Complete server credentials first.`,
+          });
+          return;
+        }
+        if (targetProvider === 'signalwire' && !hasValidCustomFrom) {
+          res.status(422).json({
+            error: 'Purchase your own SignalWire phone number under Numbers & Balance before sending SMS.',
+            requiresOwnedNumber: true,
           });
           return;
         }
@@ -8326,10 +8357,7 @@ async function startServer() {
 
         if (status.activeTelephonyProvider === 'signalwire' || targetProvider === 'signalwire') {
           const sw = getSignalWireConfig();
-          const swFromE164 =
-            (hasValidCustomFrom ? requestedFromE164 : '') ||
-            toE164Phone(sw.fromNumber) ||
-            sw.fromNumber;
+          const swFromE164 = hasValidCustomFrom ? requestedFromE164 : '';
           if (sw.projectId && sw.apiToken && sw.spaceHost && swFromE164) {
             if (!(await reserveSmsBalance('signalwire'))) return;
             const form = new URLSearchParams({
@@ -10850,6 +10878,7 @@ export class ErrorOverlay {}
         dgFinalBuffer: '',
         dgFinalizePending: false,
         dgAudioSinceFlush: false,
+        dgLastAudioSentAt: 0,
         dgWaitSpokenWords: [],
         dgWaitSpokenAt: 0,
         lastDeepgramSpokenNorm: '',
@@ -11355,6 +11384,7 @@ export class ErrorOverlay {}
         sessionObj.dgReady = false;
         sessionObj.dgFluxTurnActive = false;
         sessionObj.dgFluxTurnIndex = null;
+        sessionObj.dgSpokenTurnIndices.clear();
         sessionObj.dgEagerWarmSent = false;
         sessionObj.dgPendingPcmQueue = [];
         sessionObj.dgFinalBuffer = '';
@@ -11362,6 +11392,7 @@ export class ErrorOverlay {}
         sessionObj.dgTurnLastTranscript = '';
         sessionObj.dgFinalizePending = false;
         sessionObj.dgAudioSinceFlush = false;
+        sessionObj.dgLastAudioSentAt = 0;
         sessionObj.dgWaitSpokenWords = [];
         sessionObj.dgWaitSpokenAt = 0;
         sessionObj.latestInterimText = '';
@@ -11405,7 +11436,10 @@ export class ErrorOverlay {}
         }
       };
 
-      const flushDeepgramBuffer = (continueTurn = false) => {
+      const flushDeepgramBuffer = (
+        continueTurn = false,
+        explicitFluxTurnIdx: number | null | undefined = undefined,
+      ) => {
         if (sessionObj.dgFlushTimer) {
           clearTimeout(sessionObj.dgFlushTimer);
           sessionObj.dgFlushTimer = null;
@@ -11421,7 +11455,17 @@ export class ErrorOverlay {}
         if (!continueTurn) {
           sessionObj.latestInterimText = '';
           sessionObj.dgEagerWarmSent = false;
-          markFluxTurnSpoken(sessionObj.dgFluxTurnIndex);
+          // Only mark a Flux turn spoken when we actually have spoken text (or an explicit finished turn index),
+          // so an empty flush never blacklists an upcoming turn_index.
+          const idxToMark =
+            explicitFluxTurnIdx !== undefined
+              ? explicitFluxTurnIdx
+              : phraseToSpeak
+                ? sessionObj.dgFluxTurnIndex
+                : null;
+          if (typeof idxToMark === 'number') {
+            markFluxTurnSpoken(idxToMark);
+          }
         }
         clearRawPcmBuffer();
         if (!phraseToSpeak) {
@@ -11564,8 +11608,10 @@ export class ErrorOverlay {}
         });
         sessionObj.dgWs = dgSocket;
         let openedOnce = false;
+        let openedAt = 0;
         let receivedApiError = false;
         let fatalAuthError = false;
+        const fluxKeepAliveSilence = Buffer.alloc(2560); // 80ms @ 16kHz mono PCM16 silence
 
         dgSocket.on('open', () => {
           if (sessionObj.closed || sessionObj.engine !== 'streaming-stt-tts' || sessionObj.dgWs !== dgSocket) {
@@ -11577,19 +11623,28 @@ export class ErrorOverlay {}
             return;
           }
           openedOnce = true;
+          openedAt = Date.now();
           sessionObj.dgConnecting = false;
           sessionObj.dgReady = true;
           sessionObj.dgReconnectAttempts = 0;
           sessionObj.dgFluxTurnActive = false;
           sessionObj.dgFluxTurnIndex = null;
+          // Fresh WS starts Flux turn_index back at 0; clear prior socket's spoken set so Turn 0 is never dropped
+          sessionObj.dgSpokenTurnIndices.clear();
           sessionObj.dgEagerWarmSent = false;
+          sessionObj.dgLastAudioSentAt = Date.now();
           if (sessionObj.dgKeepAliveTimer) clearInterval(sessionObj.dgKeepAliveTimer);
           sessionObj.dgKeepAliveTimer = setInterval(() => {
             if (dgSocket.readyState === WebSocket.OPEN) {
               try {
                 if (activeTier === 'flux') {
-                  // Deepgram /v2/listen rejects JSON KeepAlive; use protocol-level WebSocket ping
+                  // Deepgram /v2/listen rejects JSON KeepAlive; send WS ping AND a short silent PCM frame
+                  // during pauses/PTT/mute so Deepgram's 10s audio-inactivity clock (NET-0001) never closes the stream.
                   dgSocket.ping();
+                  if (Date.now() - sessionObj.dgLastAudioSentAt >= 3000) {
+                    dgSocket.send(fluxKeepAliveSilence);
+                    sessionObj.dgLastAudioSentAt = Date.now();
+                  }
                 } else {
                   dgSocket.send(JSON.stringify({ type: 'KeepAlive' }));
                 }
@@ -11597,11 +11652,12 @@ export class ErrorOverlay {}
                 // ignore
               }
             }
-          }, activeTier === 'flux' ? 5000 : 4500);
+          }, activeTier === 'flux' ? 3500 : 4500);
           while (sessionObj.dgPendingPcmQueue.length > 0 && dgSocket.readyState === WebSocket.OPEN) {
             const buf = sessionObj.dgPendingPcmQueue.shift();
             if (buf && buf.length > 0) {
               dgSocket.send(buf);
+              sessionObj.dgLastAudioSentAt = Date.now();
             }
           }
           safeSend({
@@ -11640,12 +11696,21 @@ export class ErrorOverlay {}
             }
 
             if (msg.type === 'Error' || msg.error || msg.err_msg) {
+              const errCode = String(msg.code || '');
               const errDesc = String(msg.description || msg.err_msg || msg.error || '');
+              // Benign Flux turn-state warnings/errors (e.g., ForceEndTurn when turn already closed) must NOT kill the WS
+              if (
+                /FORCE_END_TURN_NO_ACTIVE_TURN|NO_ACTIVE_TURN/i.test(errCode) ||
+                /FORCE_END_TURN_NO_ACTIVE_TURN|no active turn/i.test(errDesc)
+              ) {
+                sessionObj.dgFluxTurnActive = false;
+                return;
+              }
               receivedApiError = true;
               if (/\b(401|403|unauthorized|forbidden|invalid.*key)\b/i.test(errDesc)) {
                 fatalAuthError = true;
               }
-              console.warn(`Deepgram (${activeTier}) error frame:`, errDesc);
+              console.warn(`Deepgram (${activeTier}) error frame:`, errCode || errDesc);
               try {
                 dgSocket.close();
               } catch {
@@ -11760,20 +11825,23 @@ export class ErrorOverlay {}
                 sessionObj.dgFinalBuffer = combinedTurnText.trim();
 
                 if (!sessionObj.dgFinalBuffer) {
-                  markFluxTurnSpoken(msgTurnIdx ?? sessionObj.dgFluxTurnIndex);
+                  if (typeof msgTurnIdx === 'number') {
+                    markFluxTurnSpoken(msgTurnIdx);
+                  }
                   sessionObj.cartesiaBridge?.finishActiveContext();
                   safeSend({ type: 'interim_transcript', text: '' });
                   return;
                 }
+                const endTurnIdx = typeof msgTurnIdx === 'number' ? msgTurnIdx : sessionObj.dgFluxTurnIndex;
                 const isLaughOnly = /^\[laughter\]$/i.test(sessionObj.dgFinalBuffer);
                 if (isLaughOnly && msg.trigger !== 'manual' && !wasFinalizePending) {
                   if (sessionObj.dgFlushTimer) clearTimeout(sessionObj.dgFlushTimer);
                   safeSend({ type: 'interim_transcript', text: sessionObj.dgFinalBuffer });
                   sessionObj.dgFlushTimer = setTimeout(() => {
-                    flushDeepgramBuffer(false);
+                    flushDeepgramBuffer(false, endTurnIdx);
                   }, 680);
                 } else {
-                  flushDeepgramBuffer(false);
+                  flushDeepgramBuffer(false, endTurnIdx);
                 }
                 return;
               }
@@ -11906,8 +11974,12 @@ export class ErrorOverlay {}
             return;
           }
 
-          if (openedOnce && !receivedApiError && sessionObj.dgReconnectAttempts < 3) {
-            const delayMs = 250 * Math.pow(2, sessionObj.dgReconnectAttempts);
+          if (openedOnce && !receivedApiError && openedAt > 0 && Date.now() - openedAt >= 8000) {
+            sessionObj.dgReconnectAttempts = 0;
+          }
+
+          if (openedOnce && !receivedApiError && sessionObj.dgReconnectAttempts < 5) {
+            const delayMs = Math.min(2000, 250 * Math.pow(2, sessionObj.dgReconnectAttempts));
             sessionObj.dgReconnectAttempts += 1;
             sessionObj.dgReconnectTimer = setTimeout(() => {
               sessionObj.dgReconnectTimer = null;
@@ -12368,10 +12440,10 @@ export class ErrorOverlay {}
               sessionObj.dgFinalizePending = false;
               sessionObj.dgTurnConsumedNorm = '';
               sessionObj.dgTurnLastTranscript = '';
-              sessionObj.dgFluxTurnActive = false;
               if (pendingCombined) {
                 sessionObj.dgFinalBuffer = pendingCombined;
-                flushDeepgramBuffer(false);
+                // Do not blacklist dgFluxTurnIndex here — new speech may already belong to the next turn
+                flushDeepgramBuffer(false, null);
               }
             }
             if (!sessionObj.dgWs && !sessionObj.dgConnecting && !sessionObj.dgReconnectTimer) {
@@ -12382,6 +12454,7 @@ export class ErrorOverlay {}
             }
             if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
               sessionObj.dgWs.send(pcmBuf);
+              sessionObj.dgLastAudioSentAt = Date.now();
             } else {
               sessionObj.dgPendingPcmQueue.push(pcmBuf);
               if (sessionObj.dgPendingPcmQueue.length > 120) {
@@ -12773,10 +12846,12 @@ export class ErrorOverlay {}
               }
               sessionObj.dgFinalizePending = true;
               sessionObj.dgAudioSinceFlush = false;
+              const fluxTurnIndexAtFlush = sessionObj.dgFluxTurnIndex;
               if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
                 try {
                   if (sessionObj.dgTier === 'flux') {
-                    if (sessionObj.dgFluxTurnActive || hasInterim) {
+                    // Only send ForceEndTurn when Flux actually has an open turn to avoid FORCE_END_TURN_NO_ACTIVE_TURN
+                    if (sessionObj.dgFluxTurnActive) {
                       sessionObj.dgWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
                     }
                   } else {
@@ -12802,9 +12877,12 @@ export class ErrorOverlay {}
                 sessionObj.dgTurnLastTranscript = '';
                 sessionObj.dgFluxTurnActive = false;
                 sessionObj.dgEagerWarmSent = false;
-                markFluxTurnSpoken(sessionObj.dgFluxTurnIndex);
                 clearRawPcmBuffer();
                 if (fallbackText) {
+                  // Only blacklist the turn index that existed at flush time when we actually speak its fallback text
+                  if (typeof fluxTurnIndexAtFlush === 'number') {
+                    markFluxTurnSpoken(fluxTurnIndexAtFlush);
+                  }
                   const norm = normalizeTranscriptWords(fallbackText);
                   if (
                     norm &&

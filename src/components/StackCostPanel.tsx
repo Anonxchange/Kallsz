@@ -154,21 +154,13 @@ export function StackCostPanel({
           </div>
           <p className="text-lg font-semibold text-slate-900">
             {providerStatus?.signalwireConfigured
-              ? `SignalWire (${providerStatus.signalwireFromNumber || providerStatus.fromNumber || 'Ready'})`
+              ? 'SignalWire (Connected)'
               : 'SignalWire (setup required)'}
           </p>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Call Server 1:{' '}
-            {providerStatus?.telnyxConfigured
-              ? `Ready (${providerStatus.telnyxFromNumber}${providerStatus.telnyxConnectionSource === 'auto' ? ' · Auto-linked' : ''})`
-              : providerStatus?.telnyxSmsConfigured
-                ? 'API + Number set (needs Call Control App)'
-                : 'Not set'}{' '}
-            · Call Server 2:{' '}
-            {providerStatus?.twilioConfigured ? `Ready (${providerStatus.twilioFromNumber})` : 'Not set'}{' '}
-            · Call Server 3:{' '}
+            Call Server 3 (SignalWire):{' '}
             {providerStatus?.signalwireConfigured
-              ? `Ready (${providerStatus.signalwireFromNumber})`
+              ? 'Ready · Dedicated number required per account (buy under Numbers & Balance)'
               : 'Not set'}
           </p>
           {providerStatus?.telnyxSmsConfigured && !providerStatus?.telnyxConnectionIdConfigured && onAutoSetupTelnyx && (
