@@ -249,11 +249,8 @@ export function verifyCarrierWebhookSignature(
   carrier: 'signalwire' | 'twilio',
   baseUrl: string,
 ): { ok: boolean; reason?: string } {
-  const swSigningKey = (
-    process.env.SIGNALWIRE_WEBHOOK_SIGNING_KEY ||
-    process.env.SIGNALWIRE_API_TOKEN ||
-    ''
-  ).trim();
+  const swExplicitSigningKey = (process.env.SIGNALWIRE_WEBHOOK_SIGNING_KEY || '').trim();
+  const swProjectId = (process.env.SIGNALWIRE_PROJECT_ID || '').trim();
   const twilioAuthToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
   const sharedSecret = (process.env.WEBHOOK_SECRET || '').trim();
 
@@ -261,11 +258,27 @@ export function verifyCarrierWebhookSignature(
     return { ok: true };
   }
 
-  const key = carrier === 'signalwire' ? swSigningKey || twilioAuthToken : twilioAuthToken;
+  const bodyObj =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const queryObj =
+    req.query && typeof req.query === 'object' ? (req.query as Record<string, unknown>) : {};
+
+  // SignalWire signs LaML webhooks with its Space Signing Key (SIGNALWIRE_WEBHOOK_SIGNING_KEY),
+  // NOT with SIGNALWIRE_API_TOKEN. Only enforce HMAC when an explicit signing key is configured.
+  const key = carrier === 'signalwire' ? swExplicitSigningKey : twilioAuthToken;
   if (!key) {
-    // Allow if neither signing token nor WEBHOOK_SECRET is configured, unless in strict production mode
     if (process.env.REQUIRE_WEBHOOK_SIGNATURES === 'true') {
       return { ok: false, reason: 'Webhook signing key is not configured.' };
+    }
+    if (carrier === 'signalwire' && swProjectId) {
+      const payloadAccountSid = String(
+        bodyObj.AccountSid || queryObj.AccountSid || bodyObj.project_id || '',
+      ).trim();
+      if (payloadAccountSid && payloadAccountSid !== swProjectId) {
+        return { ok: false, reason: 'SignalWire AccountSid mismatch.' };
+      }
     }
     return { ok: true };
   }
@@ -277,39 +290,60 @@ export function verifyCarrierWebhookSignature(
     return { ok: false, reason: 'Missing SignalWire/Twilio signature header.' };
   }
 
-  const fullUrl = `${baseUrl}${req.originalUrl}`;
-  const bodyObj =
-    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-      ? (req.body as Record<string, unknown>)
-      : {};
+  const normalizedBase = baseUrl.replace(/\/+$/, '');
+  const fullUrl = `${normalizedBase}${req.originalUrl}`;
+  const pathOnlyUrl = `${normalizedBase}${req.path}`;
+  const urlCandidates = Array.from(
+    new Set([
+      fullUrl,
+      pathOnlyUrl,
+      fullUrl.replace(/^http:\/\//i, 'https://'),
+      pathOnlyUrl.replace(/^http:\/\//i, 'https://'),
+    ]),
+  );
 
-  // 1. Standard Compatibility API HMAC-SHA1(url + sortedParams) base64
-  const compatData = buildCompatibilityPayloadUrlAndParams(fullUrl, bodyObj);
-  const compatDigestB64 = crypto.createHmac('sha1', key).update(compatData).digest('base64');
-  if (safeTimingEqual(sigHeader, compatDigestB64)) {
-    return { ok: true };
+  for (const candidateUrl of urlCandidates) {
+    const compatData = buildCompatibilityPayloadUrlAndParams(candidateUrl, bodyObj);
+    const sha1B64 = crypto.createHmac('sha1', key).update(compatData).digest('base64');
+    const sha1Hex = crypto.createHmac('sha1', key).update(compatData).digest('hex');
+    const sha256B64 = crypto.createHmac('sha256', key).update(compatData).digest('base64');
+    const sha256Hex = crypto.createHmac('sha256', key).update(compatData).digest('hex');
+    if (
+      safeTimingEqual(sigHeader, sha1B64) ||
+      safeTimingEqual(sigHeader, sha1Hex) ||
+      safeTimingEqual(sigHeader, sha256B64) ||
+      safeTimingEqual(sigHeader, sha256Hex)
+    ) {
+      return { ok: true };
+    }
   }
 
-  // 2. Also test without query string in case proxy/carrier signed base path or rawBody
   const rawBody = req.rawBody || '';
   if (rawBody) {
     const rawHmacSha1B64 = crypto.createHmac('sha1', key).update(rawBody).digest('base64');
     const rawHmacSha1Hex = crypto.createHmac('sha1', key).update(rawBody).digest('hex');
-    const urlRawHmacSha1B64 = crypto
-      .createHmac('sha1', key)
-      .update(fullUrl + rawBody)
-      .digest('base64');
     const rawHmacSha256Hex = crypto.createHmac('sha256', key).update(rawBody).digest('hex');
     const rawHmacSha256B64 = crypto.createHmac('sha256', key).update(rawBody).digest('base64');
-
     if (
       safeTimingEqual(sigHeader, rawHmacSha1B64) ||
       safeTimingEqual(sigHeader, rawHmacSha1Hex) ||
-      safeTimingEqual(sigHeader, urlRawHmacSha1B64) ||
       safeTimingEqual(sigHeader, rawHmacSha256Hex) ||
       safeTimingEqual(sigHeader, rawHmacSha256B64)
     ) {
       return { ok: true };
+    }
+    for (const candidateUrl of urlCandidates) {
+      const urlRawSha1B64 = crypto
+        .createHmac('sha1', key)
+        .update(candidateUrl + rawBody)
+        .digest('base64');
+      const urlRawSha256Hex = crypto
+        .createHmac('sha256', key)
+        .update(candidateUrl + rawBody)
+        .digest('hex');
+      if (safeTimingEqual(sigHeader, urlRawSha1B64) || safeTimingEqual(sigHeader, urlRawSha256Hex)) {
+        return { ok: true };
+      }
     }
   }
 

@@ -1039,23 +1039,6 @@ export default function App() {
     }
   };
 
-  const handleTestIncomingRing = async () => {
-    unlockAudio();
-    const token = await getToken();
-    const sampleContact = contacts[0];
-    await fetch('/api/calls/test-inbound', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        fromPhone: sampleContact?.phone || '+15552104821',
-        toPhone: workspace?.phoneNumber || 'Workspace Line',
-      }),
-    });
-  };
-
   const handleSelectTelephonyProvider = useCallback(
     async (nextProvider: 'telnyx' | 'twilio' | 'signalwire') => {
       if (!user || !activeWorkspaceId) return;
@@ -1765,7 +1748,7 @@ export default function App() {
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Phone }> = [
     { id: 'dialer', label: 'Dialer & Calls', icon: Phone },
-    { id: 'sms', label: 'SMS Inbox', icon: MessageSquare },
+    { id: 'sms', label: 'Messages', icon: MessageSquare },
     { id: 'voice', label: 'Voice Clone Studio', icon: Mic },
     { id: 'numbers', label: 'Numbers & Balance', icon: CreditCard },
     { id: 'contacts', label: 'Contacts', icon: Users },
@@ -2059,7 +2042,6 @@ export default function App() {
               lastCallStatus={lastCallStatus}
               acceptedIncomingCall={acceptedIncomingCall}
               onClearAcceptedIncoming={() => setAcceptedIncomingCall(null)}
-              onTestIncomingRing={handleTestIncomingRing}
               onSelectTelephonyProvider={handleSelectTelephonyProvider}
               switchingTelephony={switchingTelephony}
               onAutoSetupTelnyx={handleAutoSetupTelnyx}
@@ -2088,7 +2070,10 @@ export default function App() {
           {activeTab === 'sms' && (
             <SmsInboxPanel
               workspace={workspace}
+              currentUserId={user.uid}
               providerStatus={providerStatus}
+              ownedNumbers={ownedNumbers}
+              rateCard={rateCard}
               contacts={contacts}
               messages={smsMessages}
               prefillPhone={prefillSms.phone}

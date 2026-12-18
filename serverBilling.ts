@@ -462,9 +462,18 @@ export async function findNumberOwnerByPhone(phone: string): Promise<{
   if (!phone || !isSupabaseServerConfigured()) return {};
   const trimmed = phone.trim();
   const digits = trimmed.replace(/\D/g, '');
-  const candidates = Array.from(
-    new Set([trimmed, digits.length === 10 ? `+1${digits}` : digits.length >= 11 ? `+${digits}` : trimmed]),
-  ).filter(Boolean);
+  const candidateSet = new Set<string>([trimmed]);
+  if (digits) {
+    candidateSet.add(digits);
+    candidateSet.add(`+${digits}`);
+    if (digits.length === 10) {
+      candidateSet.add(`+1${digits}`);
+      candidateSet.add(`1${digits}`);
+    } else if (digits.length === 11 && digits.startsWith('1')) {
+      candidateSet.add(digits.slice(1));
+    }
+  }
+  const candidates = Array.from(candidateSet).filter(Boolean);
 
   try {
     const client = getSupabaseServiceClient() || getSupabaseAdmin();
@@ -484,6 +493,20 @@ export async function findNumberOwnerByPhone(phone: string): Promise<{
           ownerUserId: resolvedOwner,
         };
       }
+    }
+
+    // Fallback: match active user_wallets.active_phone_number in case a line is set on the wallet
+    const { data: walletRows } = await client
+      .from('user_wallets')
+      .select('workspace_id,user_id')
+      .in('active_phone_number', candidates)
+      .limit(1);
+
+    if (walletRows?.[0]?.workspace_id && walletRows?.[0]?.user_id) {
+      return {
+        workspaceId: String(walletRows[0].workspace_id),
+        ownerUserId: String(walletRows[0].user_id),
+      };
     }
   } catch {
     // non-fatal webhook lookup

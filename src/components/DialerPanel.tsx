@@ -3425,26 +3425,6 @@ export function DialerPanel({
                     : 'Audio Test mode'}
               </p>
             </div>
-            {onTestIncomingRing && !activeCall && (
-              <button
-                type="button"
-                disabled={testingRing}
-                onClick={async () => {
-                  unlockAudio();
-                  setTestingRing(true);
-                  try {
-                    await onTestIncomingRing();
-                  } finally {
-                    setTestingRing(false);
-                  }
-                }}
-                className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                title="Preview the incoming call popup & ringtone"
-              >
-                <PhoneIncoming className="w-3.5 h-3.5" />
-                Test Incoming Ring
-              </button>
-            )}
           </div>
 
           {clonedVoices.length > 0 && onSelectClonedVoice && (() => {

@@ -22,6 +22,7 @@ import {
 import {
   checkSupabaseMigrations,
   getSupabaseAdmin,
+  getSupabaseServiceClient,
   getSupabaseUserClient,
   isSupabaseServerConfigured,
   runWithSupabaseAccessToken,
@@ -7966,31 +7967,10 @@ async function startServer() {
     '/api/calls/test-inbound',
     requireAuth,
     requireWorkspaceAccess({ requireApproved: true }),
-    (req: AuthedWorkspaceRequest, res) => {
-      const { fromPhone, toPhone } = req.body as { fromPhone?: string; toPhone?: string };
-      const id = `sim_${crypto.randomBytes(6).toString('hex')}`;
-      const event: IncomingCallEvent = {
-        id,
-        providerCallId: id,
-        fromPhone: fromPhone || '+15552104821',
-        toPhone: toPhone || getProviderStatus().fromNumber || 'Personal Line',
-        provider: 'local-preview',
-        receivedAt: new Date().toISOString(),
-      };
-      pruneLiveCalls();
-      liveCallStore.set(id, {
-        status: 'ringing',
-        provider: 'local-preview',
-        direction: 'inbound',
-        fromPhone: event.fromPhone,
-        toPhone: event.toPhone,
-        workspaceId: req.workspace!.id,
-        ownerUserId: req.user!.uid,
-        pendingClipIds: [],
-        updatedAt: Date.now(),
+    (_req: AuthedWorkspaceRequest, res) => {
+      res.status(410).json({
+        error: 'Simulated test inbound calls are disabled in production. Call your owned SignalWire number directly to receive live inbound calls.',
       });
-      broadcastIncomingCall(event, req.workspace!.id, req.user!.uid);
-      res.json({ ok: true, event });
     },
   );
 
@@ -8388,7 +8368,18 @@ async function startServer() {
               const friendlyErr = isAuthErr
                 ? await diagnoseSignalWireAuthError(sw, errText, 'sms')
                 : `Call Server 3 SMS error: ${errText}`;
-              res.status(422).json({ error: friendlyErr });
+              const failedSmsId = await persistOutboundSms({
+                provider: 'signalwire',
+                providerMessageId: '',
+                statusValue: 'failed',
+                costCents: 0,
+                fromLine: swFromE164,
+              });
+              res.status(422).json({
+                error: friendlyErr,
+                smsId: failedSmsId,
+                status: 'failed',
+              });
               return;
             }
             const smsJson = (await smsResp.json()) as { sid?: string };
@@ -8415,23 +8406,217 @@ async function startServer() {
           }
         }
 
-        const smsId = await persistOutboundSms({
-          provider: 'local-log',
-          providerMessageId: '',
-          statusValue: 'queued',
-          costCents: 0,
-        });
-        res.json({
-          mode: 'local-log',
-          provider: 'local-log',
-          providerMessageId: '',
-          smsId,
-          status: 'queued',
-          costCents: 0,
+        res.status(422).json({
+          error:
+            'SignalWire SMS is not configured or you do not have an active SignalWire number yet. Purchase a SignalWire number under Numbers & Balance first.',
         });
       } catch (err) {
         console.error('SMS send error:', err);
         res.status(500).json({ error: err instanceof Error ? err.message : 'SMS send failed.' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/sms/:smsId/retry',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: true }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const smsId = String(req.params.smsId || '').trim();
+        if (!smsId || !req.workspace?.id || !req.user?.uid) {
+          res.status(400).json({ error: 'Valid SMS message ID is required.' });
+          return;
+        }
+        const admin = getSupabaseAdmin();
+        const { data: existing, error: fetchErr } = await admin
+          .from('sms_messages')
+          .select('*')
+          .eq('id', smsId)
+          .eq('workspace_id', req.workspace.id)
+          .or(`owner_user_id.eq.${req.user.uid},handled_by_uid.eq.${req.user.uid}`)
+          .maybeSingle();
+
+        if (fetchErr || !existing) {
+          res.status(404).json({ error: 'Outbox message not found.' });
+          return;
+        }
+        if (existing.direction !== 'outbound') {
+          res.status(400).json({ error: 'Only outbound messages can be retried.' });
+          return;
+        }
+
+        const cleanedPhone = toE164Phone(String(existing.to_phone || existing.contact_phone || ''));
+        const bodyText = String(existing.body || '').trim();
+        if (!isValidPhone(cleanedPhone) || !bodyText) {
+          res.status(400).json({ error: 'Message has an invalid recipient phone number or empty body.' });
+          return;
+        }
+
+        const sw = getSignalWireConfig();
+        if (!sw.projectId || !sw.apiToken || !sw.spaceHost) {
+          res.status(422).json({ error: 'SignalWire SMS credentials are not configured.' });
+          return;
+        }
+
+        const ownedResolution = await resolveUserOwnedNumber({
+          workspaceId: req.workspace.id,
+          userId: req.user.uid,
+          requestedFromNumber: String(existing.from_phone || '').trim() || undefined,
+          preferredProvider: 'signalwire',
+        });
+        if (!ownedResolution.ok || !ownedResolution.phoneNumber) {
+          res.status(ownedResolution.statusCode || 422).json({
+            error:
+              ownedResolution.error ||
+              'Purchase your own SignalWire phone number under Numbers & Balance before retrying SMS.',
+          });
+          return;
+        }
+
+        const swFromE164 = toE164Phone(ownedResolution.phoneNumber);
+        const { costCents: smsChargeCents, segments: smsSegments } = calculateSmsCostCents(bodyText);
+
+        const debit = await debitUserWallet({
+          workspaceId: req.workspace.id,
+          userId: req.user.uid,
+          amountCents: smsChargeCents,
+          eventType: 'sms',
+          provider: 'signalwire',
+          description: `SMS retry (${smsSegments} seg) to ${cleanedPhone}`,
+          metadata: { toPhone: cleanedPhone, segments: smsSegments, retrySmsId: smsId },
+        });
+        if (!debit.ok) {
+          res.status(402).json({
+            error: debit.insufficientBalance
+              ? `Insufficient prepaid balance (${formatCentsUsd(debit.balanceCents)}) to send this SMS (${formatCentsUsd(debit.requiredCents)}).`
+              : debit.error || 'Unable to verify prepaid balance.',
+            insufficientBalance: debit.insufficientBalance,
+            walletBalanceCents: debit.balanceCents,
+          });
+          return;
+        }
+
+        const form = new URLSearchParams({
+          To: cleanedPhone,
+          From: swFromE164,
+          Body: bodyText,
+        });
+        const smsResp = await fetch(
+          `https://${sw.spaceHost}/api/laml/2010-04-01/Accounts/${encodeURIComponent(sw.projectId)}/Messages.json`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${Buffer.from(`${sw.projectId}:${sw.apiToken}`).toString('base64')}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: form,
+          },
+        );
+        if (!smsResp.ok) {
+          await refundUserWallet({
+            workspaceId: req.workspace.id,
+            userId: req.user.uid,
+            amountCents: debit.debitedCents,
+            provider: 'signalwire',
+            description: `Refund for failed SMS retry to ${cleanedPhone}`,
+          });
+          const errText = await smsResp.text().catch(() => '');
+          res.status(422).json({ error: `Call Server 3 SMS error: ${errText.slice(0, 240)}` });
+          return;
+        }
+
+        const smsJson = (await smsResp.json()) as { sid?: string };
+        const providerMessageId = smsJson.sid || '';
+        const writer = getSupabaseServiceClient() || getSupabaseAdmin();
+        const { error: updErr } = await writer
+          .from('sms_messages')
+          .update({
+            status: 'sent',
+            provider: 'signalwire',
+            provider_message_id: providerMessageId,
+            cost_cents: smsChargeCents,
+            from_phone: swFromE164,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', smsId)
+          .eq('workspace_id', req.workspace.id);
+
+        if (updErr) {
+          await writer.from('sms_messages').insert({
+            workspace_id: req.workspace.id,
+            owner_user_id: req.user.uid,
+            from_phone: swFromE164,
+            to_phone: cleanedPhone,
+            contact_phone: cleanedPhone,
+            contact_name: String(existing.contact_name || cleanedPhone).slice(0, 120),
+            direction: 'outbound',
+            body: bodyText.slice(0, 1600),
+            status: 'sent',
+            provider: 'signalwire',
+            provider_message_id: providerMessageId,
+            cost_cents: smsChargeCents,
+            handled_by_uid: req.user.uid,
+            handled_by_name: String(existing.handled_by_name || req.user.displayName || 'Member'),
+          });
+        }
+
+        emitWalletDebitAlert(debit, req.workspace.id, req.user.uid);
+        res.json({
+          ok: true,
+          smsId,
+          status: 'sent',
+          provider: 'signalwire',
+          providerMessageId,
+          costCents: smsChargeCents,
+          walletBalanceCents: debit.balanceCents,
+          lowBalance: debit.lowBalance,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'SMS retry failed.' });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/sms/:smsId',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const smsId = String(req.params.smsId || '').trim();
+        if (!smsId || !req.workspace?.id || !req.user?.uid) {
+          res.status(400).json({ error: 'Valid SMS message ID is required.' });
+          return;
+        }
+        const reader = getSupabaseAdmin();
+        const { data: ownedRow } = await reader
+          .from('sms_messages')
+          .select('id,owner_user_id,handled_by_uid')
+          .eq('id', smsId)
+          .eq('workspace_id', req.workspace.id)
+          .or(`owner_user_id.eq.${req.user.uid},handled_by_uid.eq.${req.user.uid}`)
+          .maybeSingle();
+
+        if (!ownedRow) {
+          res.status(404).json({ error: 'Message not found or not owned by your account.' });
+          return;
+        }
+
+        const writer = getSupabaseServiceClient() || getSupabaseAdmin();
+        const { error: delErr } = await writer
+          .from('sms_messages')
+          .delete()
+          .eq('id', smsId)
+          .eq('workspace_id', req.workspace.id);
+
+        if (delErr) {
+          res.status(422).json({ error: delErr.message || 'Could not delete message.' });
+          return;
+        }
+        res.json({ ok: true, id: smsId });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Delete failed.' });
       }
     },
   );
@@ -8811,17 +8996,53 @@ async function startServer() {
           return;
         }
         const authHeader = `Basic ${Buffer.from(`${sw.projectId}:${sw.apiToken}`).toString('base64')}`;
-        const lamlKind = numberType === 'tollfree' ? 'TollFree' : 'Local';
+        const COUNTRY_DIAL_PREFIX: Record<string, string> = {
+          US: '+1',
+          CA: '+1',
+          GB: '+44',
+          AU: '+61',
+        };
+        const COUNTRY_LABELS: Record<string, string> = {
+          US: 'United States',
+          CA: 'Canada',
+          GB: 'United Kingdom',
+          AU: 'Australia',
+        };
+        const expectedPrefix = COUNTRY_DIAL_PREFIX[country] || '';
+        const isNanpa = country === 'US' || country === 'CA';
+        const cleanedIntlArea = !isNanpa && areaCode ? areaCode.replace(/^0+/, '') : areaCode;
 
-        const fetchSignalWireLaml = async (inRegion?: string, pageSize = '24') => {
-          const lamlQs = new URLSearchParams({ PageSize: pageSize });
-          if (areaCode) lamlQs.set('AreaCode', areaCode);
-          if (inRegion && numberType === 'local' && (country === 'US' || country === 'CA')) {
-            lamlQs.set('InRegion', inRegion);
+        const matchesExpectedCountry = (phone: string): boolean => {
+          const normalized = toE164Phone(phone);
+          if (!normalized) return false;
+          if (expectedPrefix) {
+            return normalized.startsWith(expectedPrefix);
           }
-          if (contains) lamlQs.set('Contains', contains);
+          return true;
+        };
+
+        const fetchSignalWireLaml = async (
+          lamlKindOverride: 'Local' | 'TollFree' | 'National' | 'Mobile',
+          inRegion?: string,
+          pageSize = '24',
+        ) => {
+          const lamlQs = new URLSearchParams({ PageSize: pageSize });
+          if (isNanpa) {
+            if (areaCode) lamlQs.set('AreaCode', areaCode);
+            if (inRegion && numberType === 'local') {
+              lamlQs.set('InRegion', inRegion);
+            }
+            if (contains) lamlQs.set('Contains', contains);
+          } else {
+            // For UK (GB) and AU (AU), LaML AreaCode is NANPA-only; use Contains prefix matching
+            if (cleanedIntlArea && !contains) {
+              lamlQs.set('Contains', `${expectedPrefix}${cleanedIntlArea}*`);
+            } else if (contains) {
+              lamlQs.set('Contains', contains);
+            }
+          }
           return fetch(
-            `https://${sw.spaceHost}/api/laml/2010-04-01/Accounts/${encodeURIComponent(sw.projectId)}/AvailablePhoneNumbers/${encodeURIComponent(country)}/${lamlKind}.json?${lamlQs.toString()}`,
+            `https://${sw.spaceHost}/api/laml/2010-04-01/Accounts/${encodeURIComponent(sw.projectId)}/AvailablePhoneNumbers/${encodeURIComponent(country)}/${lamlKindOverride}.json?${lamlQs.toString()}`,
             { headers: { Authorization: authHeader }, signal: AbortSignal.timeout(8000) },
           ).catch(() => null);
         };
@@ -8845,10 +9066,13 @@ async function startServer() {
           }>;
         }): SwNumberResult[] =>
           (json.available_phone_numbers || [])
-            .filter((item) => item.phone_number)
+            .filter((item) => item.phone_number && matchesExpectedCountry(item.phone_number))
             .map((item) => ({
-              phoneNumber: item.phone_number!,
-              region: formatRegionLabel(item.locality, item.region),
+              phoneNumber: toE164Phone(item.phone_number!) || item.phone_number!,
+              region:
+                formatRegionLabel(item.locality, item.region) !== 'General'
+                  ? formatRegionLabel(item.locality, item.region)
+                  : COUNTRY_LABELS[country] || country,
               provider: 'signalwire' as const,
               monthlyCostCents: computeSignalWireNumberPriceCents(item.phone_number!, numberType),
               upfrontCostCents: 0,
@@ -8856,8 +9080,26 @@ async function startServer() {
               smsEnabled: item.capabilities?.SMS !== false && item.capabilities?.sms !== false,
             }));
 
-        // 1. Try LaML compatibility inventory first
-        const lamlResp = await fetchSignalWireLaml(stateRegion || undefined, !areaCode && !stateRegion ? '36' : '20');
+        const dedupeByPhone = (items: SwNumberResult[]): SwNumberResult[] => {
+          const seen = new Set<string>();
+          const out: SwNumberResult[] = [];
+          for (const item of items) {
+            if (!seen.has(item.phoneNumber)) {
+              seen.add(item.phoneNumber);
+              out.push(item);
+            }
+          }
+          return out;
+        };
+
+        // 1. Try LaML compatibility inventory first (supports ISO country path US/CA/GB/AU)
+        const primaryLamlKind: 'Local' | 'TollFree' = numberType === 'tollfree' ? 'TollFree' : 'Local';
+        const lamlResp = await fetchSignalWireLaml(
+          primaryLamlKind,
+          isNanpa ? stateRegion || undefined : undefined,
+          !areaCode && !stateRegion ? '36' : '20',
+        );
+        let lamlResults: SwNumberResult[] = [];
         if (lamlResp?.ok) {
           const json = (await lamlResp.json()) as {
             available_phone_numbers?: Array<{
@@ -8867,51 +9109,73 @@ async function startServer() {
               capabilities?: { voice?: boolean; sms?: boolean; SMS?: boolean };
             }>;
           };
-          let lamlResults = mapLamlPayload(json);
+          lamlResults = mapLamlPayload(json);
+        }
 
-          // SignalWire unfiltered US Local searches often sort CA numbers first; pull NY/TX/FL samples in parallel when user didn't filter
-          if (
-            lamlResults.length > 0 &&
-            country === 'US' &&
-            numberType === 'local' &&
-            !areaCode &&
-            !stateRegion
-          ) {
-            const uniqueRegions = new Set(lamlResults.map((r) => r.region));
-            if (uniqueRegions.size <= 1) {
-              const extraStates = ['NY', 'TX', 'FL', 'IL'];
-              const extraResps = await Promise.all(
-                extraStates.map((st) =>
-                  fetchSignalWireLaml(st, '4')
-                    .then(async (r) => (r?.ok ? mapLamlPayload((await r.json()) as never) : []))
-                    .catch(() => [] as SwNumberResult[]),
-                ),
-              );
-              const merged = [...lamlResults];
-              for (const batch of extraResps) {
-                merged.push(...batch);
-              }
-              lamlResults = diversifyByRegion(merged, 12);
-            } else {
-              lamlResults = diversifyByRegion(lamlResults, 12);
-            }
+        // For UK (GB) and Australia (AU), local numbers are often listed under Local, National, or Mobile in LaML
+        if (!isNanpa && numberType === 'local' && lamlResults.length < 6) {
+          const [nationalResp, mobileResp] = await Promise.all([
+            fetchSignalWireLaml('National', undefined, '16'),
+            fetchSignalWireLaml('Mobile', undefined, '16'),
+          ]);
+          const extraBatches: SwNumberResult[] = [];
+          if (nationalResp?.ok) {
+            extraBatches.push(...mapLamlPayload((await nationalResp.json()) as never));
           }
+          if (mobileResp?.ok) {
+            extraBatches.push(...mapLamlPayload((await mobileResp.json()) as never));
+          }
+          lamlResults = dedupeByPhone([...lamlResults, ...extraBatches]);
+        }
 
-          if (lamlResults.length > 0) {
-            res.json({ provider: 'signalwire', country, results: lamlResults.slice(0, 12) });
-            return;
+        // SignalWire unfiltered US Local searches often sort CA numbers first; pull NY/TX/FL/IL samples when unfiltered
+        if (
+          lamlResults.length > 0 &&
+          country === 'US' &&
+          numberType === 'local' &&
+          !areaCode &&
+          !stateRegion
+        ) {
+          const uniqueRegions = new Set(lamlResults.map((r) => r.region));
+          if (uniqueRegions.size <= 1) {
+            const extraStates = ['NY', 'TX', 'FL', 'IL'];
+            const extraResps = await Promise.all(
+              extraStates.map((st) =>
+                fetchSignalWireLaml('Local', st, '4')
+                  .then(async (r) => (r?.ok ? mapLamlPayload((await r.json()) as never) : []))
+                  .catch(() => [] as SwNumberResult[]),
+              ),
+            );
+            const merged = [...lamlResults];
+            for (const batch of extraResps) {
+              merged.push(...batch);
+            }
+            lamlResults = diversifyByRegion(merged, 12);
+          } else {
+            lamlResults = diversifyByRegion(lamlResults, 12);
           }
         }
 
-        // 2. Fallback to native Relay REST inventory with exact SignalWire parameter names
+        if (lamlResults.length > 0) {
+          res.json({ provider: 'signalwire', country, results: lamlResults.slice(0, 12) });
+          return;
+        }
+
+        // 2. Fallback to native Relay REST inventory — strictly scoped by country dialing prefix so +1 US numbers NEVER leak into UK/AU!
         const fetchSignalWireRelay = async (regionFilter?: string, maxRes = '30') => {
           const relayQs = new URLSearchParams({
             max_results: maxRes,
             number_type: numberType,
           });
-          if (areaCode) relayQs.set('areacode', areaCode);
-          if (regionFilter && numberType === 'local') relayQs.set('region', regionFilter);
-          if (contains) relayQs.set('contains', contains);
+          if (isNanpa) {
+            if (areaCode) relayQs.set('areacode', areaCode);
+            if (regionFilter && numberType === 'local') relayQs.set('region', regionFilter);
+            if (contains) relayQs.set('contains', contains);
+          } else {
+            // Relay REST defaults to US unless starts_with is explicitly restricted to +44 / +61
+            relayQs.set('starts_with', `${expectedPrefix}${cleanedIntlArea || ''}`);
+            if (contains) relayQs.set('contains', contains);
+          }
           return fetch(
             `https://${sw.spaceHost}/api/relay/rest/phone_numbers/search?${relayQs.toString()}`,
             { headers: { Authorization: authHeader, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) },
@@ -8930,13 +9194,19 @@ async function startServer() {
           }>;
         }): SwNumberResult[] =>
           (relayJson.data || [])
-            .filter((item) => item.e164 || item.phone_number)
+            .filter((item) => {
+              const rawPhone = item.e164 || item.phone_number || '';
+              return Boolean(rawPhone) && matchesExpectedCountry(rawPhone);
+            })
             .map((item) => {
               const caps = Array.isArray(item.capabilities) ? new Set(item.capabilities) : null;
-              const phone = (item.e164 || item.phone_number)!;
+              const rawPhone = (item.e164 || item.phone_number)!;
+              const phone = toE164Phone(rawPhone) || rawPhone;
+              const formattedRegion = formatRegionLabel(item.city || item.rate_center, item.state || item.region);
               return {
                 phoneNumber: phone,
-                region: formatRegionLabel(item.city || item.rate_center, item.state || item.region),
+                region:
+                  formattedRegion !== 'General' ? formattedRegion : COUNTRY_LABELS[country] || country,
                 provider: 'signalwire' as const,
                 monthlyCostCents: computeSignalWireNumberPriceCents(phone, numberType),
                 upfrontCostCents: 0,
@@ -8945,33 +9215,61 @@ async function startServer() {
               };
             });
 
-        const relayResp = await fetchSignalWireRelay(stateRegion || undefined, !areaCode && !stateRegion ? '36' : '20');
-        if (!relayResp.ok) {
-          const errText = await relayResp.text().catch(() => '');
-          if (relayResp.status === 402 || relayResp.status === 403 || lamlResp?.status === 402 || lamlResp?.status === 403) {
+        // For CA without areaCode/region, avoid Relay REST fallback which defaults to US (+1)
+        const shouldQueryRelay =
+          country === 'US' ||
+          !isNanpa ||
+          (country === 'CA' && Boolean(areaCode || stateRegion));
+
+        let results: SwNumberResult[] = [];
+        if (shouldQueryRelay) {
+          const relayResp = await fetchSignalWireRelay(
+            isNanpa ? stateRegion || undefined : undefined,
+            !areaCode && !stateRegion ? '36' : '20',
+          );
+          if (!relayResp.ok) {
+            const errText = await relayResp.text().catch(() => '');
+            if (
+              relayResp.status === 402 ||
+              relayResp.status === 403 ||
+              lamlResp?.status === 402 ||
+              lamlResp?.status === 403
+            ) {
+              res.status(422).json({
+                error:
+                  'Call Server 3 number inventory requires an active upgraded billing plan and Numbers scope on your API token.',
+              });
+              return;
+            }
+            if (!isNanpa) {
+              // Return a clean empty international inventory message instead of a confusing 422
+              res.json({
+                provider: 'signalwire',
+                country,
+                results: [],
+                message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers are currently available on SignalWire for this search. Verify that international numbers and ${COUNTRY_LABELS[country] || country} geographic permissions are enabled in your SignalWire Space.`,
+              });
+              return;
+            }
             res.status(422).json({
-              error:
-                'Call Server 3 number inventory requires an active upgraded billing plan and Numbers scope on your API token.',
+              error: `Call Server 3 number search failed (${relayResp.status}): ${errText.slice(0, 220)}`,
             });
             return;
           }
-          res.status(422).json({
-            error: `Call Server 3 number search failed (${relayResp.status}): ${errText.slice(0, 220)}`,
-          });
-          return;
+          const relayJson = (await relayResp.json()) as {
+            data?: Array<{
+              e164?: string;
+              phone_number?: string;
+              region?: string;
+              city?: string;
+              state?: string;
+              rate_center?: string;
+              capabilities?: string[];
+            }>;
+          };
+          results = mapRelayPayload(relayJson);
         }
-        const relayJson = (await relayResp.json()) as {
-          data?: Array<{
-            e164?: string;
-            phone_number?: string;
-            region?: string;
-            city?: string;
-            state?: string;
-            rate_center?: string;
-            capabilities?: string[];
-          }>;
-        };
-        let results = mapRelayPayload(relayJson);
+
         if (
           results.length > 0 &&
           country === 'US' &&
@@ -8998,6 +9296,17 @@ async function startServer() {
             results = diversifyByRegion(results, 12);
           }
         }
+
+        if (results.length === 0 && !isNanpa) {
+          res.json({
+            provider: 'signalwire',
+            country,
+            results: [],
+            message: `No ${COUNTRY_LABELS[country] || country} (${expectedPrefix}) numbers were returned by SignalWire${cleanedIntlArea ? ` for area code ${cleanedIntlArea}` : ''}. Try clearing filters, or enable ${COUNTRY_LABELS[country] || country} international inventory in your SignalWire Space.`,
+          });
+          return;
+        }
+
         res.json({ provider: 'signalwire', country, results: results.slice(0, 12) });
         return;
       }
@@ -9968,6 +10277,7 @@ async function startServer() {
     const baseUrl = getBaseUrl(req);
     const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, 'signalwire', baseUrl);
     if (!sigCheck.ok) {
+      console.warn(`[SignalWire SMS Webhook] Rejected (${sigCheck.reason || 'Unauthorized'})`);
       res.status(401).send(sigCheck.reason || 'Unauthorized');
       return;
     }
@@ -9975,23 +10285,29 @@ async function startServer() {
       ...(req.query as Record<string, string>),
       ...(req.body as Record<string, string>),
     };
-    const { From, To, Body, MessageSid } = params;
-    if (From && Body) {
+    const fromPhone = toE164Phone(params.From || params.from_number || params.from || '') || params.From || params.from_number || '';
+    const toPhone = toE164Phone(params.To || params.to_number || params.to || '') || params.To || params.to_number || '';
+    const bodyText = String(params.Body ?? params.body ?? '').trim();
+    const messageSid = String(params.MessageSid || params.SmsSid || params.id || '');
+    if (fromPhone && bodyText) {
       const routed = await persistInboundSmsToDb({
-        fromPhone: From,
-        toPhone: To || '',
-        body: Body.slice(0, 1600),
+        fromPhone,
+        toPhone,
+        body: bodyText.slice(0, 1600),
         provider: 'signalwire',
-        providerMessageId: MessageSid || '',
+        providerMessageId: messageSid,
       });
+      if (!routed.workspaceId) {
+        console.warn(`[SignalWire SMS Webhook] Received inbound SMS to ${toPhone} from ${fromPhone}, but no owning user matched in phone_numbers.`);
+      }
       broadcastInboundSms(
         {
           id: crypto.randomBytes(8).toString('hex'),
-          fromPhone: From,
-          toPhone: To || '',
-          body: Body.slice(0, 1600),
+          fromPhone,
+          toPhone,
+          body: bodyText.slice(0, 1600),
           provider: 'signalwire',
-          providerMessageId: MessageSid || '',
+          providerMessageId: messageSid,
           receivedAt: new Date().toISOString(),
         },
         routed.workspaceId,
@@ -10006,6 +10322,7 @@ async function startServer() {
     const baseUrl = getBaseUrl(req);
     const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, 'signalwire', baseUrl);
     if (!sigCheck.ok) {
+      console.warn(`[SignalWire Call Webhook] Rejected (${sigCheck.reason || 'Unauthorized'})`);
       res.status(401).send(sigCheck.reason || 'Unauthorized');
       return;
     }
@@ -10013,10 +10330,15 @@ async function startServer() {
       ...(req.query as Record<string, string>),
       ...(req.body as Record<string, string>),
     };
-    const { CallSid, From, To } = params;
+    const CallSid = String(params.CallSid || params.call_id || '');
+    const From = toE164Phone(params.From || params.from || '') || params.From || params.from || '';
+    const To = toE164Phone(params.To || params.to || '') || params.To || params.to || '';
     if (CallSid) {
       pruneLiveCalls();
       const owner = await findNumberOwnerByPhone(To || '');
+      if (!owner.workspaceId) {
+        console.warn(`[SignalWire Call Webhook] Inbound call ${CallSid} to ${To} from ${From} did not match any owned phone number.`);
+      }
       liveCallStore.set(CallSid, {
         status: 'ringing',
         provider: 'signalwire',

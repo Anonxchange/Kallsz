@@ -201,6 +201,8 @@ export interface Contact {
 export interface SmsMessage {
   id: string;
   workspaceId: string;
+  fromPhone?: string;
+  toPhone?: string;
   contactPhone: string;
   contactName: string;
   direction: 'inbound' | 'outbound';
@@ -211,8 +213,18 @@ export interface SmsMessage {
   costCents: number;
   handledByUid: string;
   handledByName: string;
+  errorMessage?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface SmsDraft {
+  id: string;
+  toPhone: string;
+  contactName: string;
+  fromPhone?: string;
+  body: string;
+  updatedAt: string;
 }
 
 export interface CallLog {
