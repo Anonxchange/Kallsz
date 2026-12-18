@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react';
 import { DollarSign } from 'lucide-react';
-import type { CallLog, ProviderStatus, SmsMessage } from '../types';
+import type { BillingRateCard, CallLog, ProviderStatus, SmsMessage } from '../types';
 import { formatCallServerLabel, formatVoiceEngineLabel } from '../utils/serverLabels';
 
 interface StackCostPanelProps {
   providerStatus: ProviderStatus | null;
   callLogs: CallLog[];
   smsMessages: SmsMessage[];
+  rateCard?: BillingRateCard | null;
   onSelectTelephonyProvider?: (provider: 'telnyx' | 'twilio' | 'signalwire') => Promise<void>;
   switchingTelephony?: boolean;
   onAutoSetupTelnyx?: () => Promise<{
@@ -42,6 +43,7 @@ export function StackCostPanel({
   providerStatus,
   callLogs,
   smsMessages,
+  rateCard,
   onSelectTelephonyProvider,
   switchingTelephony,
   onAutoSetupTelnyx,
@@ -79,59 +81,73 @@ export function StackCostPanel({
     return (callCents + smsCents) / 100;
   }, [callLogs, smsMessages]);
 
-  const stackComparisons = useMemo(() => {
-    // Average ~750 chars spoken per minute of cloned voice call
-    const charsPerMin = 750;
-    const totalCharsK = (monthlyMinutes * charsPerMin) / 1000;
+  const liveCallUsd = (rateCard?.liveCallCentsPerMin ?? 8) / 100;
+  const scriptedCallUsd = (rateCard?.standardCallCentsPerMin ?? 4) / 100;
+  const smsUsCaUsd = (rateCard?.smsCentsUsCa ?? rateCard?.smsCentsPerSegment ?? 1.2) / 100;
+  const smsUkUsd = (rateCard?.smsCentsUk ?? 5.5) / 100;
+  const smsAuUsd = (rateCard?.smsCentsAu ?? 6.8) / 100;
+  const smsIntlUsd = (rateCard?.smsCentsIntl ?? 8.5) / 100;
+  const freeVoiceCloneLimit = rateCard?.freeVoiceCloneLimit ?? 5;
+  const voiceCloneExtraUsd = (rateCard?.voiceCloneExtraCents ?? 0.4) / 100;
 
+  const stackComparisons = useMemo(() => {
     return [
       {
-        name: 'Call Server 1 + Voice Engine Dedicated',
-        fit: 'Lowest cost at >2,000 mins/mo',
-        callRate: '$0.004 / min',
-        voiceRate: '$0 / char (fixed $12 VPS)',
-        smsRate: '$0.004 / SMS',
-        didCost: '$1.00 / mo',
-        monthlyTotal: 1 + 12 + monthlyMinutes * 0.004 + monthlySms * 0.004,
+        name: 'United States & Canada (+1)',
+        fit: 'Local 10DLC SMS + Live Cloned Voice (includes carrier passthrough)',
+        callRate: `$${liveCallUsd.toFixed(2)} / min`,
+        voiceRate: `$${scriptedCallUsd.toFixed(2)} / min scripted`,
+        smsRate: `$${smsUsCaUsd.toFixed(3)} / seg`,
+        didCost: '$2.99 / mo',
+        monthlyTotal: 2.99 + monthlyMinutes * liveCallUsd + monthlySms * smsUsCaUsd,
       },
       {
-        name: 'Call Server 1 + Voice Engine HD (Recommended)',
-        fit: 'Cheapest zero-ops cloud stack',
-        callRate: '$0.004 / min',
-        voiceRate: '$0.015 / 1K chars',
-        smsRate: '$0.004 / SMS',
-        didCost: '$1.00 / mo',
-        monthlyTotal: 1 + monthlyMinutes * 0.004 + totalCharsK * 0.015 + monthlySms * 0.004,
+        name: 'US / Canada Toll-Free (+1 8xx)',
+        fit: 'High-deliverability nationwide Toll-Free line',
+        callRate: `$${liveCallUsd.toFixed(2)} / min`,
+        voiceRate: `$${scriptedCallUsd.toFixed(2)} / min scripted`,
+        smsRate: `$${smsUsCaUsd.toFixed(3)} / seg`,
+        didCost: '$4.99 / mo',
+        monthlyTotal: 4.99 + monthlyMinutes * liveCallUsd + monthlySms * smsUsCaUsd,
       },
       {
-        name: 'Call Server 3 + Voice Engine HD',
-        fit: 'Low-cost LaML + two-way Media Streams',
-        callRate: '$0.0045 / min',
-        voiceRate: '$0.015 / 1K chars',
-        smsRate: '$0.0045 / SMS',
-        didCost: '$1.00 / mo',
-        monthlyTotal: 1 + monthlyMinutes * 0.0045 + totalCharsK * 0.015 + monthlySms * 0.0045,
+        name: 'United Kingdom (+44)',
+        fit: 'UK local voice + carrier-rated UK mobile SMS',
+        callRate: `$${liveCallUsd.toFixed(2)} / min`,
+        voiceRate: `$${scriptedCallUsd.toFixed(2)} / min scripted`,
+        smsRate: `$${smsUkUsd.toFixed(3)} / seg`,
+        didCost: '$4.99 / mo',
+        monthlyTotal: 4.99 + monthlyMinutes * liveCallUsd + monthlySms * smsUkUsd,
       },
       {
-        name: 'Call Server 1 + Voice Engine Ultra',
-        fit: 'Lowest live call latency (~90ms)',
-        callRate: '$0.004 / min',
-        voiceRate: '$0.040 / 1K chars',
-        smsRate: '$0.004 / SMS',
-        didCost: '$1.00 / mo',
-        monthlyTotal: 1 + monthlyMinutes * 0.004 + totalCharsK * 0.04 + monthlySms * 0.004,
+        name: 'Australia (+61)',
+        fit: 'AU local voice + carrier-rated AU mobile SMS',
+        callRate: `$${liveCallUsd.toFixed(2)} / min`,
+        voiceRate: `$${scriptedCallUsd.toFixed(2)} / min scripted`,
+        smsRate: `$${smsAuUsd.toFixed(3)} / seg`,
+        didCost: '$4.99 / mo',
+        monthlyTotal: 4.99 + monthlyMinutes * liveCallUsd + monthlySms * smsAuUsd,
       },
       {
-        name: 'Call Server 2 + Voice Engine Studio (Baseline)',
-        fit: 'Standard high-throughput routing',
-        callRate: '$0.013 / min',
-        voiceRate: '$0.150 / 1K chars',
-        smsRate: '$0.0079 / SMS',
-        didCost: '$1.15 / mo',
-        monthlyTotal: 1.15 + monthlyMinutes * 0.013 + totalCharsK * 0.15 + monthlySms * 0.0079,
+        name: 'International Destinations (Global)',
+        fit: 'Cross-border voice & international carrier SMS routes',
+        callRate: `$${liveCallUsd.toFixed(2)} / min`,
+        voiceRate: `$${scriptedCallUsd.toFixed(2)} / min scripted`,
+        smsRate: `$${smsIntlUsd.toFixed(3)} / seg`,
+        didCost: '$4.99 / mo',
+        monthlyTotal: 4.99 + monthlyMinutes * liveCallUsd + monthlySms * smsIntlUsd,
       },
     ];
-  }, [monthlyMinutes, monthlySms]);
+  }, [
+    liveCallUsd,
+    scriptedCallUsd,
+    smsUsCaUsd,
+    smsUkUsd,
+    smsAuUsd,
+    smsIntlUsd,
+    monthlyMinutes,
+    monthlySms,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -398,10 +414,13 @@ export function StackCostPanel({
           <div>
             <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
               <DollarSign className="w-4 h-4 text-teal-700" />
-              Cheapest Stack Monthly Estimator
+              Call Server Rate Card &amp; Monthly Estimator
             </h2>
             <p className="text-sm text-slate-500">
-              Compare monthly costs across providers for your staff’s call minutes and SMS volume.
+              Live wallet rates including Call Server carrier fees and platform margin. Custom voice cloning includes{' '}
+              <span className="font-medium text-slate-800">{freeVoiceCloneLimit} free voices</span>{' '}
+              outside default presets, then{' '}
+              <span className="font-mono font-medium text-slate-800">${voiceCloneExtraUsd.toFixed(3)}/clone</span>.
             </p>
           </div>
         </div>
@@ -427,9 +446,9 @@ export function StackCostPanel({
 
           <div>
             <div className="flex justify-between text-sm mb-2">
-              <span className="font-medium text-slate-700">Monthly SMS Sent + Received</span>
+              <span className="font-medium text-slate-700">Monthly SMS Segments</span>
               <span className="font-mono tabular-nums font-semibold text-slate-900">
-                {monthlySms.toLocaleString()} SMS
+                {monthlySms.toLocaleString()} seg
               </span>
             </div>
             <input
@@ -448,28 +467,29 @@ export function StackCostPanel({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
-                <th className="py-2.5 pr-4">Stack Combination</th>
-                <th className="py-2.5 px-4">Call Rate</th>
-                <th className="py-2.5 px-4">Cloned Voice TTS</th>
-                <th className="py-2.5 px-4">SMS Rate</th>
+                <th className="py-2.5 pr-4">Region / Route</th>
+                <th className="py-2.5 px-4">Live Voice</th>
+                <th className="py-2.5 px-4">SMS Segment</th>
+                <th className="py-2.5 px-4">Number Rental</th>
                 <th className="py-2.5 pl-4 text-right">Est. Monthly Total</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {stackComparisons.map((row, idx) => (
-                <tr key={row.name} className={idx === 1 ? 'bg-teal-50/50' : ''}>
+                <tr key={row.name} className={idx === 0 ? 'bg-teal-50/50' : ''}>
                   <td className="py-3 pr-4">
                     <div className="font-medium text-slate-900">{row.name}</div>
                     <div className="text-xs text-slate-500">{row.fit}</div>
                   </td>
                   <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                    {row.callRate}
-                  </td>
-                  <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                    {row.voiceRate}
+                    <div>{row.callRate}</div>
+                    <div className="text-[11px] text-slate-500">{row.voiceRate}</div>
                   </td>
                   <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
                     {row.smsRate}
+                  </td>
+                  <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                    {row.didCost}
                   </td>
                   <td className="py-3 pl-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                     ${row.monthlyTotal.toFixed(2)} / mo

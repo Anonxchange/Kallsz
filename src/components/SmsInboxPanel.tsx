@@ -112,7 +112,38 @@ function formatTimeFull(iso?: string): string {
 }
 
 function formatCents(cents: number): string {
-  return `$${(Math.max(0, cents) / 100).toFixed(2)}`;
+  const abs = Math.abs(cents);
+  const sign = cents < 0 ? '-' : '';
+  const hasFraction = Math.abs(abs - Math.round(abs)) > 0.0001;
+  return `${sign}$${(abs / 100).toFixed(hasFraction ? 3 : 2)}`;
+}
+
+function getSmsRateForPhone(
+  phone: string,
+  rateCard: BillingRateCard | null | undefined,
+): { rateCents: number; regionLabel: string } {
+  const usCa = rateCard?.smsCentsUsCa ?? rateCard?.smsCentsPerSegment ?? 1.2;
+  const uk = rateCard?.smsCentsUk ?? 5.5;
+  const au = rateCard?.smsCentsAu ?? 6.8;
+  const intl = rateCard?.smsCentsIntl ?? 8.5;
+  const cleaned = String(phone || '').replace(/[^\d+]/g, '');
+  if (!cleaned) {
+    return { rateCents: usCa, regionLabel: 'US/CA' };
+  }
+  if (cleaned.startsWith('+44') || (cleaned.startsWith('44') && cleaned.length >= 11)) {
+    return { rateCents: uk, regionLabel: 'UK' };
+  }
+  if (cleaned.startsWith('+61') || (cleaned.startsWith('61') && cleaned.length >= 10)) {
+    return { rateCents: au, regionLabel: 'AU' };
+  }
+  if (
+    cleaned.startsWith('+1') ||
+    (cleaned.startsWith('1') && cleaned.length === 11) ||
+    (!cleaned.startsWith('+') && cleaned.length === 10)
+  ) {
+    return { rateCents: usCa, regionLabel: 'US/CA' };
+  }
+  return { rateCents: intl, regionLabel: 'Intl' };
 }
 
 export function SmsInboxPanel({
@@ -429,7 +460,14 @@ export function SmsInboxPanel({
     [localOutbox, selectedOutboxId],
   );
 
-  const smsRateCents = rateCard?.smsCentsPerSegment ?? 2;
+  const smsUsCaRateCents = rateCard?.smsCentsUsCa ?? rateCard?.smsCentsPerSegment ?? 1.2;
+  const smsUkRateCents = rateCard?.smsCentsUk ?? 5.5;
+  const smsAuRateCents = rateCard?.smsCentsAu ?? 6.8;
+  const smsIntlRateCents = rateCard?.smsCentsIntl ?? 8.5;
+  const composeDestinationRate = useMemo(
+    () => getSmsRateForPhone(composeToPhone, rateCard),
+    [composeToPhone, rateCard],
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -826,7 +864,7 @@ export function SmsInboxPanel({
             <span className="font-mono text-slate-800">
               {defaultFromPhone || 'No Call Server number purchased yet'}
             </span>
-            {rateCard ? ` · ${formatCents(smsRateCents)}/segment` : ''}
+            {` · US/CA ${formatCents(smsUsCaRateCents)} · UK ${formatCents(smsUkRateCents)} · AU ${formatCents(smsAuRateCents)} · Intl ${formatCents(smsIntlRateCents)} / seg`}
           </p>
         </div>
 
@@ -1381,7 +1419,7 @@ export function SmsInboxPanel({
                       <span>
                         Est. cost:{' '}
                         {composeMetrics.segments > 0
-                          ? formatCents(composeMetrics.segments * smsRateCents)
+                          ? `${formatCents(composeMetrics.segments * composeDestinationRate.rateCents)} (${composeDestinationRate.regionLabel})`
                           : '$0.00'}
                       </span>
                     </div>
@@ -1720,11 +1758,15 @@ export function SmsInboxPanel({
                           </div>
 
                           <div className="flex items-center gap-3">
-                            {replyMetrics.chars > 0 && (
-                              <span className="text-[11px] font-mono tabular-nums text-slate-400 hidden sm:inline">
-                                {replyMetrics.chars}c · {replyMetrics.segments} seg
-                              </span>
-                            )}
+                            {replyMetrics.chars > 0 && (() => {
+                              const destRate = getSmsRateForPhone(threadPhone, rateCard);
+                              return (
+                                <span className="text-[11px] font-mono tabular-nums text-slate-400 hidden sm:inline">
+                                  {replyMetrics.chars}c · {replyMetrics.segments} seg ·{' '}
+                                  {formatCents(replyMetrics.segments * destRate.rateCents)} ({destRate.regionLabel})
+                                </span>
+                              );
+                            })()}
                             <button
                               type="submit"
                               disabled={sending || !replyText.trim()}

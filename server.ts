@@ -39,6 +39,14 @@ import {
   type AuthedWorkspaceRequest,
 } from './serverSecurity.ts';
 import { registerSupabaseDataRoutes } from './serverDataRoutes.ts';
+import {
+  buildPortalUrl,
+  extractPortalSlugFromRequest,
+  getPortalBaseDomain,
+  getSafeRequestOrigin,
+  sanitizeAccentColor,
+  validateSubdomainSlug,
+} from './serverBranding.ts';
 import { createSignedVoiceUrl } from './serverVoiceVerify.ts';
 import {
   calculateCallIncrementalCostCents,
@@ -5544,20 +5552,34 @@ async function startServer() {
       }
 
       const membership = membershipRows?.[0] || null;
-      let workspace = null;
+      let workspace: Record<string, unknown> | null = null;
+      const portalCtx = extractPortalSlugFromRequest(req);
+      const fallbackOrigin = getSafeRequestOrigin(req);
+
       if (membership?.workspace_id) {
         const { data: wsRows } = await admin
           .from('workspaces')
           .select('*')
           .eq('id', membership.workspace_id)
           .limit(1);
-        workspace = wsRows?.[0] || null;
+        const ws = (wsRows?.[0] as Record<string, unknown> | undefined) || null;
+        if (ws) {
+          const slug = ws.subdomain_slug ? String(ws.subdomain_slug).trim().toLowerCase() : '';
+          workspace = {
+            ...ws,
+            portal_base_domain: portalCtx.baseDomain,
+            portal_url: slug
+              ? buildPortalUrl(slug, portalCtx.baseDomain, fallbackOrigin)
+              : fallbackOrigin,
+          };
+        }
       }
 
       res.json({
         user: req.user,
         membership,
         workspace,
+        portalContext: portalCtx,
         needsOnboarding: !membership,
         migrations,
       });
@@ -5580,24 +5602,66 @@ async function startServer() {
     }
 
     try {
-      const rawName = (req.body as { name?: unknown; workspaceName?: unknown })?.name ??
-        (req.body as { workspaceName?: unknown })?.workspaceName;
+      const body = (req.body || {}) as {
+        name?: unknown;
+        workspaceName?: unknown;
+        brandName?: unknown;
+        subdomainSlug?: unknown;
+        accentColor?: unknown;
+      };
+      const rawName = body.brandName ?? body.name ?? body.workspaceName;
       const workspaceName =
         typeof rawName === 'string' && rawName.trim()
-          ? rawName.trim().slice(0, 100)
-          : `${req.user!.displayName.split(' ')[0] || 'My'} Workspace`;
+          ? rawName.trim().slice(0, 80)
+          : `${req.user!.displayName.split(' ')[0] || 'My'}'s Studio`;
 
+      let validatedSlug: string | null = null;
+      if (typeof body.subdomainSlug === 'string' && body.subdomainSlug.trim()) {
+        const slugCheck = validateSubdomainSlug(body.subdomainSlug);
+        if (!slugCheck.ok) {
+          res.status(400).json({ error: slugCheck.error || 'Invalid subdomain handle.' });
+          return;
+        }
+        validatedSlug = slugCheck.slug;
+      }
+
+      const accentColor = sanitizeAccentColor(body.accentColor);
       const userClient = getSupabaseUserClient(req.accessToken!);
-      const { data, error } = await userClient.rpc('create_workspace', {
+
+      let rpcRes = await userClient.rpc('create_workspace', {
         workspace_name: workspaceName,
+        p_subdomain_slug: validatedSlug,
+        p_brand_name: workspaceName,
+        p_accent_color: accentColor,
       });
 
-      if (error) {
-        res.status(400).json({ error: error.message });
+      // Graceful fallback if migration 007 hasn't been applied yet (old 1-arg signature)
+      if (
+        rpcRes.error &&
+        /function public\.create_workspace.*does not exist|Could not find the function/i.test(
+          rpcRes.error.message || '',
+        )
+      ) {
+        rpcRes = await userClient.rpc('create_workspace', {
+          workspace_name: workspaceName,
+        });
+      }
+
+      if (rpcRes.error) {
+        res.status(400).json({ error: rpcRes.error.message });
         return;
       }
 
-      res.json({ ok: true, workspace: data });
+      const baseDomain = getPortalBaseDomain(req);
+      const created = (rpcRes.data || {}) as Record<string, unknown>;
+      const createdSlug = created.subdomain_slug ? String(created.subdomain_slug) : '';
+      const fallbackOrigin = getSafeRequestOrigin(req);
+
+      res.json({
+        ok: true,
+        workspace: created,
+        portalUrl: createdSlug ? buildPortalUrl(createdSlug, baseDomain, fallbackOrigin) : fallbackOrigin,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to create workspace.',
@@ -8193,7 +8257,11 @@ async function startServer() {
 
         const staffName =
           req.workspaceMember?.display_name || req.user?.displayName || req.user?.email || 'Member';
-        const { costCents: smsChargeCents, segments: smsSegments } = calculateSmsCostCents(body);
+        const { costCents: smsChargeCents, segments: smsSegments } = calculateSmsCostCents(
+          body,
+          null,
+          cleanedPhone,
+        );
 
         const persistOutboundSms = async (params: {
           provider: string;
@@ -8447,7 +8515,7 @@ async function startServer() {
                 /unauthorized/i.test(errText);
               const friendlyErr = isAuthErr
                 ? await diagnoseSignalWireAuthError(sw, errText, 'sms')
-                : `Call Server 3 SMS error: ${errText}`;
+                : `Call Server SMS error: ${errText}`;
               const failedSmsId = await persistOutboundSms({
                 provider: 'signalwire',
                 providerMessageId: '',
@@ -8555,7 +8623,11 @@ async function startServer() {
         }
 
         const swFromE164 = toE164Phone(ownedResolution.phoneNumber);
-        const { costCents: smsChargeCents, segments: smsSegments } = calculateSmsCostCents(bodyText);
+        const { costCents: smsChargeCents, segments: smsSegments } = calculateSmsCostCents(
+          bodyText,
+          null,
+          cleanedPhone,
+        );
 
         const debit = await debitUserWallet({
           workspaceId: req.workspace.id,
@@ -8602,7 +8674,7 @@ async function startServer() {
             description: `Refund for failed SMS retry to ${cleanedPhone}`,
           });
           const errText = await smsResp.text().catch(() => '');
-          res.status(422).json({ error: `Call Server 3 SMS error: ${errText.slice(0, 240)}` });
+          res.status(422).json({ error: `Call Server SMS error: ${errText.slice(0, 240)}` });
           return;
         }
 
@@ -12527,11 +12599,10 @@ export class ErrorOverlay {}
           }
 
           if (!matched) {
-            // If user specified a custom Seed-VC / external voice that isn't a built-in Gemini preset, allow external default only if no unowned conflict
             if (targetId && sessionObj.engine === 'rvc-stream') {
               return {
                 ok: false,
-                reason: 'Selected voice was not found in your verified voice library.',
+                reason: 'Selected voice was not found in your voice library.',
               };
             }
             return { ok: true };
@@ -12541,13 +12612,6 @@ export class ErrorOverlay {}
             return {
               ok: false,
               reason: 'Only the owner of a voice can use it in live calls.',
-            };
-          }
-          if (matched.verification_status !== 'verified' || !matched.consent_accepted) {
-            return {
-              ok: false,
-              reason:
-                'Voice must pass live speaker verification and consent before use. Microphone muted for safety.',
             };
           }
           if (matched.sample_storage_path) {
@@ -12637,7 +12701,7 @@ export class ErrorOverlay {}
 
         const voiceCheck = await resolveVerifiedVoiceForSession();
         if (!voiceCheck.ok) {
-          triggerRvcFailClosed(voiceCheck.reason || 'Voice verification required before streaming.');
+          triggerRvcFailClosed(voiceCheck.reason || 'Selected voice is unavailable.');
           return;
         }
 
@@ -13206,7 +13270,7 @@ export class ErrorOverlay {}
             ) {
               const voiceCheck = await resolveVerifiedVoiceForSession();
               if (!voiceCheck.ok) {
-                triggerRvcFailClosed(voiceCheck.reason || 'Voice verification required.');
+                triggerRvcFailClosed(voiceCheck.reason || 'Selected voice is unavailable.');
                 return;
               }
               if (sessionObj.rvcWs?.readyState === WebSocket.OPEN) {

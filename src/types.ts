@@ -9,6 +9,29 @@ export type VoiceProvider =
   | 'gemini-voice-design';
 export type BaseVoiceName = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 
+export type BrandAccentColor =
+  | 'teal'
+  | 'indigo'
+  | 'emerald'
+  | 'blue'
+  | 'violet'
+  | 'rose'
+  | 'amber'
+  | 'slate';
+
+export interface PublicPortalBranding {
+  matched: boolean;
+  slug: string;
+  brandName: string;
+  tagline: string;
+  logoUrl: string;
+  accentColor: BrandAccentColor;
+  personalGreeting: string;
+  baseDomain: string;
+  portalUrl: string;
+  resolvedBy: 'subdomain' | 'query' | 'none';
+}
+
 export interface WorkspaceConfig {
   id?: string;
   name: string;
@@ -27,6 +50,14 @@ export interface WorkspaceConfig {
   activeVoiceDocId?: string;
   monthlyBudgetCents: number;
   balanceCents?: number;
+  subdomainSlug?: string;
+  brandName?: string;
+  brandTagline?: string;
+  brandLogoUrl?: string;
+  brandAccentColor?: BrandAccentColor;
+  personalGreeting?: string;
+  portalBaseDomain?: string;
+  portalUrl?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -147,6 +178,12 @@ export interface BillingRateCard {
   liveCallCentsPerMin: number;
   standardCallCentsPerMin: number;
   smsCentsPerSegment: number;
+  smsCentsUsCa?: number;
+  smsCentsUk?: number;
+  smsCentsAu?: number;
+  smsCentsIntl?: number;
+  freeVoiceCloneLimit?: number;
+  voiceCloneExtraCents?: number;
   markupMultiplier: number;
 }
 
@@ -325,5 +362,6 @@ export type ActiveTab =
   | 'voice'
   | 'numbers'
   | 'contacts'
+  | 'branding'
   | 'staff'
   | 'stack';

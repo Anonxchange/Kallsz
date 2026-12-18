@@ -10,13 +10,13 @@ import {
   AlertCircle,
   Volume2,
   Check,
-  ShieldCheck,
-  RefreshCw,
 } from 'lucide-react';
 import type {
   BaseVoiceName,
+  BillingRateCard,
   ClonedVoice,
   ProviderStatus,
+  UserWallet,
   VoiceScript,
   WorkspaceConfig,
 } from '../types';
@@ -26,6 +26,8 @@ import { formatVoiceEngineLabel } from '../utils/serverLabels';
 interface VoiceStudioPanelProps {
   isOwner: boolean;
   workspace: WorkspaceConfig | null;
+  wallet?: UserWallet | null;
+  rateCard?: BillingRateCard | null;
   providerStatus: ProviderStatus | null;
   clonedVoices: ClonedVoice[];
   scripts: VoiceScript[];
@@ -42,18 +44,16 @@ interface VoiceStudioPanelProps {
   onRefreshWorkspace: () => Promise<void>;
 }
 
-interface VerificationChallenge {
-  voiceId: string;
-  voiceName: string;
-  challengeId: string;
-  phrase: string;
-  consentStatement: string;
-  expiresAt: string;
+function formatClonePriceUsd(cents: number): string {
+  const usd = Math.max(0, cents) / 100;
+  return usd < 0.01 ? `$${usd.toFixed(3)}` : `$${usd.toFixed(2)}`;
 }
 
 export function VoiceStudioPanel({
   isOwner,
   workspace,
+  wallet,
+  rateCard,
   providerStatus,
   clonedVoices,
   scripts,
@@ -80,13 +80,6 @@ export function VoiceStudioPanel({
   const [recordSec, setRecordSec] = useState(0);
   const [uploadingSample, setUploadingSample] = useState(false);
 
-  const [challenge, setChallenge] = useState<VerificationChallenge | null>(null);
-  const [loadingChallenge, setLoadingChallenge] = useState(false);
-  const [consentChecked, setConsentChecked] = useState(false);
-  const [recordingVerify, setRecordingVerify] = useState(false);
-  const [verifySec, setVerifySec] = useState(0);
-  const [verifyingSpeaker, setVerifyingSpeaker] = useState(false);
-
   const [synthesizing, setSynthesizing] = useState(false);
   const [switchingVoiceId, setSwitchingVoiceId] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -102,12 +95,20 @@ export function VoiceStudioPanel({
   const sampleChunksRef = useRef<Blob[]>([]);
   const sampleTimerRef = useRef<number | null>(null);
 
-  const verifyRecorderRef = useRef<MediaRecorder | null>(null);
-  const verifyChunksRef = useRef<Blob[]>([]);
-  const verifyTimerRef = useRef<number | null>(null);
-
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
+
+  const freeCloneLimit = rateCard?.freeVoiceCloneLimit ?? 5;
+  const extraCloneCents = rateCard?.voiceCloneExtraCents ?? 0.4; // $0.004
+  const extraClonePriceLabel = formatClonePriceUsd(extraCloneCents);
+  const customVoiceCount = clonedVoices.length;
+  const freeRemaining = Math.max(0, freeCloneLimit - customVoiceCount);
+  const nextCloneIsPaid = customVoiceCount >= freeCloneLimit;
+  const balanceUsd =
+    typeof wallet?.balanceUsd === 'number'
+      ? wallet.balanceUsd
+      : (wallet?.balanceCents ?? workspace?.balanceCents ?? 0) / 100;
+  const hasEnoughBalanceForExtra = balanceUsd * 100 >= extraCloneCents;
 
   useEffect(() => {
     if (!workspace) return;
@@ -119,7 +120,6 @@ export function VoiceStudioPanel({
   useEffect(() => {
     return () => {
       if (sampleTimerRef.current) window.clearInterval(sampleTimerRef.current);
-      if (verifyTimerRef.current) window.clearInterval(verifyTimerRef.current);
       if (previewObjectUrlRef.current) {
         URL.revokeObjectURL(previewObjectUrlRef.current);
         previewObjectUrlRef.current = null;
@@ -127,46 +127,15 @@ export function VoiceStudioPanel({
     };
   }, []);
 
-  const requestChallengeForVoice = async (voiceId: string, label: string) => {
-    setErrorMsg('');
-    setLoadingChallenge(true);
-    try {
-      const token = await getToken();
-      const resp = await fetch(`/api/voice/${encodeURIComponent(voiceId)}/challenge`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await readJsonResponse<{
-        challengeId?: string;
-        phrase?: string;
-        consentStatement?: string;
-        expiresAt?: string;
-        error?: string;
-      }>(resp);
-      if (!resp.ok || !data.challengeId || !data.phrase) {
-        throw new Error(data.error || 'Could not generate verification sentence.');
-      }
-      setChallenge({
-        voiceId,
-        voiceName: label,
-        challengeId: data.challengeId,
-        phrase: data.phrase,
-        consentStatement:
-          data.consentStatement ||
-          'I confirm this is my own voice and I authorize Kall to convert my live speech into this voice during calls.',
-        expiresAt: data.expiresAt || '',
-      });
-      setConsentChecked(false);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to request verification sentence.');
-    } finally {
-      setLoadingChallenge(false);
-    }
-  };
-
   const uploadSampleBlob = async (blob: Blob) => {
     setErrorMsg('');
     setStatusMsg('');
+    if (nextCloneIsPaid && !hasEnoughBalanceForExtra) {
+      setErrorMsg(
+        `You have used all ${freeCloneLimit} free custom voice clones. Extra clones cost ${extraClonePriceLabel} each from your prepaid balance (current balance: $${balanceUsd.toFixed(2)}). Top up in Numbers & Balance first.`,
+      );
+      return;
+    }
     setUploadingSample(true);
     try {
       const base64 = await blobToBase64(blob);
@@ -188,19 +157,25 @@ export function VoiceStudioPanel({
       });
       const data = await readJsonResponse<{
         voice?: ClonedVoice;
+        chargedCents?: number;
+        chargedUsd?: number;
+        freeVoicesRemaining?: number;
         error?: string;
       }>(resp);
       if (!resp.ok || !data.voice) {
-        throw new Error(data.error || 'Could not upload voice sample.');
+        throw new Error(data.error || 'Could not clone voice sample.');
       }
 
       await onRefreshWorkspace();
+      const chargedLabel =
+        typeof data.chargedCents === 'number' && data.chargedCents > 0
+          ? ` (${formatClonePriceUsd(data.chargedCents)} deducted from balance)`
+          : ` (${typeof data.freeVoicesRemaining === 'number' ? data.freeVoicesRemaining : Math.max(0, freeRemaining - 1)} of ${freeCloneLimit} free clones remaining)`;
       setStatusMsg(
-        `Sample saved privately for "${data.voice.name}" (no training needed). Complete the live speaker check below to unlock it.`,
+        `Cloned and activated "${data.voice.name}"${chargedLabel}. Ready to use immediately on live calls.`,
       );
-      await requestChallengeForVoice(data.voice.id, data.voice.name);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not upload voice sample.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not clone voice sample.');
     } finally {
       setUploadingSample(false);
     }
@@ -212,6 +187,13 @@ export function VoiceStudioPanel({
       sampleRecorderRef.current?.stop();
       if (sampleTimerRef.current) window.clearInterval(sampleTimerRef.current);
       setRecordingSample(false);
+      return;
+    }
+
+    if (nextCloneIsPaid && !hasEnoughBalanceForExtra) {
+      setErrorMsg(
+        `You have used all ${freeCloneLimit} free custom voice clones. Extra clones cost ${extraClonePriceLabel} each from your prepaid balance. Top up in Numbers & Balance first.`,
+      );
       return;
     }
 
@@ -255,102 +237,6 @@ export function VoiceStudioPanel({
       return;
     }
     void uploadSampleBlob(file);
-  };
-
-  const submitLiveVerificationBlob = async (blob: Blob) => {
-    if (!challenge) return;
-    setErrorMsg('');
-    setStatusMsg('');
-    setVerifyingSpeaker(true);
-    try {
-      const base64 = await blobToBase64(blob);
-      const token = await getToken();
-      const resp = await fetch(`/api/voice/${encodeURIComponent(challenge.voiceId)}/verify`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          challengeId: challenge.challengeId,
-          audioBase64: base64,
-          mimeType: blob.type || 'audio/webm',
-          consentAccepted: consentChecked,
-        }),
-      });
-      const data = await readJsonResponse<{
-        voice?: ClonedVoice;
-        speakerSimilarityScore?: number;
-        error?: string;
-      }>(resp);
-      if (!resp.ok || !data.voice) {
-        await onRefreshWorkspace();
-        throw new Error(data.error || 'Live speaker verification failed.');
-      }
-
-      const simText =
-        typeof data.speakerSimilarityScore === 'number'
-          ? ` (match score ${(data.speakerSimilarityScore * 100).toFixed(0)}%)`
-          : '';
-      await onSelectClonedVoice(data.voice);
-      await onRefreshWorkspace();
-      setChallenge(null);
-      setConsentChecked(false);
-      setStatusMsg(
-        `Verified "${data.voice.name}"${simText}, saved your consent record, and set it as your active call voice without training.`,
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Verification failed.');
-    } finally {
-      setVerifyingSpeaker(false);
-    }
-  };
-
-  const handleToggleVerifyRecording = async () => {
-    if (!challenge) return;
-    setErrorMsg('');
-    if (!consentChecked && !recordingVerify) {
-      setErrorMsg('Please check the consent box before recording your verification sentence.');
-      return;
-    }
-    if (recordingVerify) {
-      verifyRecorderRef.current?.stop();
-      if (verifyTimerRef.current) window.clearInterval(verifyTimerRef.current);
-      setRecordingVerify(false);
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: { ideal: 1 },
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      const recorder = new MediaRecorder(stream);
-      verifyChunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) verifyChunksRef.current.push(e.data);
-      };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(verifyChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size > 0) {
-          void submitLiveVerificationBlob(blob);
-        }
-      };
-      verifyRecorderRef.current = recorder;
-      recorder.start();
-      setVerifySec(0);
-      setRecordingVerify(true);
-      verifyTimerRef.current = window.setInterval(() => {
-        setVerifySec((s) => s + 1);
-      }, 1000);
-    } catch {
-      setErrorMsg('Microphone permission is required to read the verification sentence live.');
-    }
   };
 
   const handlePreviewSynthesis = async () => {
@@ -407,7 +293,7 @@ export function VoiceStudioPanel({
         voiceStylePrompt: stylePrompt.trim(),
         baseVoiceName,
       });
-      setStatusMsg('Updated workspace fallback voice settings.');
+      setStatusMsg('Updated fallback voice settings.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save voice settings.');
     }
@@ -465,7 +351,7 @@ export function VoiceStudioPanel({
             )}
             <div className="min-w-0">
               <h2 className="text-lg font-semibold text-slate-900">
-                {workspace?.voiceName || 'My Verified Voice'}
+                {workspace?.voiceName || 'My Cloned Voice'}
               </h2>
               <p className="text-sm text-slate-500 mt-0.5">
                 Live Engine:{' '}
@@ -473,8 +359,7 @@ export function VoiceStudioPanel({
                   ? 'Seed-VC Zero-Shot GPU Worker Ready'
                   : formatVoiceEngineLabel(
                       workspace?.voiceProvider || providerStatus?.activeVoiceProvider || 'self-hosted',
-                    )}{' '}
-                · ID: <span className="font-mono text-xs">{workspace?.activeVoiceDocId || workspace?.voiceId || 'None selected'}</span>
+                    )}
               </p>
             </div>
           </div>
@@ -493,7 +378,7 @@ export function VoiceStudioPanel({
             </div>
           )}
 
-          {/* Step 1: Upload Voice Sample (Zero-Shot / No Training Needed) */}
+          {/* Upload or Record Voice Sample (Instant Zero-Shot Cloning) */}
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -510,7 +395,7 @@ export function VoiceStudioPanel({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                  Fallback script voice
+                  Default preset voice
                 </label>
                 <select
                   value={baseVoiceName}
@@ -539,14 +424,50 @@ export function VoiceStudioPanel({
             </div>
 
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">
-                  Step 1: Record or Upload Your Voice Sample (No Training Required)
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Samples are stored in private storage tied strictly to your account. After uploading, verify your voice live in Step 2 before selecting it.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Record or Upload Voice Sample (Instant Cloning)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Upload a 10–30 second WAV/MP3 clip or record live. Your cloned voice activates immediately with no verification step.
+                  </p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 text-[11px] font-semibold font-mono tabular-nums rounded-md border whitespace-nowrap ${
+                    nextCloneIsPaid
+                      ? 'bg-amber-50 text-amber-900 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {nextCloneIsPaid
+                    ? `Extra clone: ${extraClonePriceLabel}`
+                    : `${Math.min(customVoiceCount, freeCloneLimit)}/${freeCloneLimit} free clones used`}
+                </span>
               </div>
+
+              <div
+                className={`text-xs rounded-lg px-3 py-2 border ${
+                  nextCloneIsPaid
+                    ? 'bg-amber-50/70 border-amber-200 text-amber-900'
+                    : 'bg-white border-slate-200 text-slate-600'
+                }`}
+              >
+                {nextCloneIsPaid ? (
+                  <>
+                    You have reached your <span className="font-semibold">{freeCloneLimit} free custom voice</span> limit (outside default preset voices). Additional clones cost{' '}
+                    <span className="font-mono font-semibold">{extraClonePriceLabel}</span> each from your prepaid balance (current balance:{' '}
+                    <span className="font-mono font-semibold">${balanceUsd.toFixed(balanceUsd % 0.01 !== 0 ? 3 : 2)}</span>).
+                  </>
+                ) : (
+                  <>
+                    Includes <span className="font-semibold">{freeCloneLimit} free custom cloned voices</span> (outside the 5 default preset voices). You have{' '}
+                    <span className="font-semibold">{freeRemaining} free</span> left; extra clones after {freeCloneLimit} cost only{' '}
+                    <span className="font-mono font-semibold">{extraClonePriceLabel}</span> each from your balance.
+                  </>
+                )}
+              </div>
+
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
@@ -560,20 +481,26 @@ export function VoiceStudioPanel({
                 >
                   {recordingSample ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
                   {recordingSample
-                    ? `Stop & Save (${recordSec}s)`
+                    ? `Stop & Clone (${recordSec}s)`
                     : uploadingSample
-                      ? 'Uploading Sample...'
-                      : 'Record My Sample'}
+                      ? 'Cloning Voice...'
+                      : nextCloneIsPaid
+                        ? `Record & Clone (${extraClonePriceLabel})`
+                        : 'Record & Clone'}
                 </button>
 
                 <label className="h-10 px-4 inline-flex items-center gap-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0">
                   <Upload className="w-4 h-4" />
-                  Upload WAV / MP3
+                  {nextCloneIsPaid ? `Upload WAV / MP3 (${extraClonePriceLabel})` : 'Upload WAV / MP3'}
                   <input
                     type="file"
                     accept="audio/*"
                     className="hidden"
-                    onChange={(e) => handleFileUpload(e.target.files?.[0])}
+                    disabled={uploadingSample}
+                    onChange={(e) => {
+                      handleFileUpload(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
                   />
                 </label>
 
@@ -583,76 +510,16 @@ export function VoiceStudioPanel({
                     onClick={handleSaveManualSettings}
                     className="h-10 px-3.5 text-sm font-medium text-slate-700 hover:text-slate-900 border border-slate-200 bg-white rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
-                    Save Fallback Notes
+                    Save Default Notes
                   </button>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Step 2: Random Sentence Challenge & Live Speaker Verification */}
-          {challenge && (
-            <div className="p-4 rounded-xl bg-teal-50/70 border border-teal-200 space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-teal-950 flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-teal-700" />
-                    Step 2: Live Verification &amp; Consent for &ldquo;{challenge.voiceName}&rdquo;
-                  </h3>
-                  <p className="text-xs text-teal-900/80 mt-0.5">
-                    Read the sentence below aloud into your microphone so we can confirm you match the uploaded sample.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={loadingChallenge || recordingVerify || verifyingSpeaker}
-                  onClick={() => void requestChallengeForVoice(challenge.voiceId, challenge.voiceName)}
-                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 rounded-md shrink-0"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingChallenge ? 'animate-spin' : ''}`} />
-                  New Sentence
-                </button>
-              </div>
-
-              <div className="p-3 bg-white border border-teal-200 rounded-lg text-sm font-medium text-slate-900">
-                &ldquo;{challenge.phrase}&rdquo;
-              </div>
-
-              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={consentChecked}
-                  onChange={(e) => setConsentChecked(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                />
-                <span>{challenge.consentStatement}</span>
-              </label>
-
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => void handleToggleVerifyRecording()}
-                  disabled={verifyingSpeaker}
-                  className={`h-10 px-4 inline-flex items-center gap-2 text-sm font-semibold rounded-lg transition-colors ${
-                    recordingVerify
-                      ? 'bg-red-600 hover:bg-red-700 text-white'
-                      : 'bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-50'
-                  }`}
-                >
-                  {recordingVerify ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                  {recordingVerify
-                    ? `Stop & Verify (${verifySec}s)`
-                    : verifyingSpeaker
-                      ? 'Checking Speaker Match...'
-                      : 'Record Sentence Live'}
-                </button>
-              </div>
-            </div>
-          )}
-
           <div className="border-t border-slate-100 pt-4 space-y-3">
             <label className="block text-xs font-medium text-slate-600">
-              Test &amp; hear fallback preset voice
+              Test &amp; hear default preset voice
             </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
@@ -676,32 +543,23 @@ export function VoiceStudioPanel({
 
         <div className="lg:col-span-5 space-y-6">
           <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900">Your Private Voices</h2>
-              <p className="text-sm text-slate-500 mt-0.5">
-                Only you can select or delete your uploaded voices ({clonedVoices.length}). Voices require live speaker verification &amp; consent before calls.
-              </p>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">Your Private Voices</h2>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  {clonedVoices.length} custom {clonedVoices.length === 1 ? 'voice' : 'voices'} saved ({freeCloneLimit} free, then {extraClonePriceLabel} each).
+                </p>
+              </div>
             </div>
 
             {clonedVoices.length === 0 ? (
               <div className="py-6 px-4 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
-                No voices uploaded yet. Record or upload a sample on the left to get started.
+                No custom voices cloned yet. Record or upload an audio clip on the left to clone instantly.
               </div>
             ) : (
               <div className="divide-y divide-slate-100 max-h-[320px] overflow-y-auto">
                 {clonedVoices.map((voice) => {
                   const isActive = workspace?.activeVoiceDocId === voice.id;
-                  const isVerified =
-                    voice.verificationStatus === 'verified' && Boolean(voice.consentAccepted);
-                  const statusLabel = isVerified
-                    ? `Verified${
-                        typeof voice.speakerSimilarityScore === 'number'
-                          ? ` (${(voice.speakerSimilarityScore * 100).toFixed(0)}%)`
-                          : ''
-                      }`
-                    : voice.verificationStatus === 'rejected'
-                      ? 'Verification Failed — Retry'
-                      : 'Needs Live Verification';
 
                   return (
                     <div
@@ -712,29 +570,12 @@ export function VoiceStudioPanel({
                         <div className="flex items-center gap-2 text-sm font-medium text-slate-900">
                           <span className="truncate">{voice.name}</span>
                         </div>
-                        <div
-                          className={`text-xs mt-0.5 ${
-                            isVerified
-                              ? 'text-emerald-700 font-medium'
-                              : voice.verificationStatus === 'rejected'
-                                ? 'text-red-600 font-medium'
-                                : 'text-amber-700 font-medium'
-                          }`}
-                        >
-                          {statusLabel}
+                        <div className="text-xs mt-0.5 text-emerald-700 font-medium">
+                          Ready for live calls
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {!isVerified ? (
-                          <button
-                            type="button"
-                            disabled={loadingChallenge}
-                            onClick={() => void requestChallengeForVoice(voice.id, voice.name)}
-                            className="h-8 px-3 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap"
-                          >
-                            Verify Now
-                          </button>
-                        ) : isActive ? (
+                        {isActive ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg whitespace-nowrap">
                             <Check className="w-3 h-3" />
                             Active

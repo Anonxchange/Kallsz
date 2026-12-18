@@ -3611,46 +3611,38 @@ export function DialerPanel({
             </div>
           </div>
 
-          {clonedVoices.length > 0 && onSelectClonedVoice && (() => {
-            const verifiedVoices = clonedVoices.filter(
-              (v) => v.verificationStatus === 'verified' && v.consentAccepted,
-            );
-            return (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-                  <label
-                    htmlFor="dialer-active-voice"
-                    className="text-xs font-medium text-slate-600 shrink-0"
-                  >
-                    Active Voice
-                  </label>
-                  <select
-                    id="dialer-active-voice"
-                    value={workspace?.activeVoiceDocId || ''}
-                    disabled={verifiedVoices.length === 0}
-                    onChange={(e) => {
-                      const chosen = verifiedVoices.find((v) => v.id === e.target.value);
-                      if (chosen) void onSelectClonedVoice(chosen);
-                    }}
-                    className="flex-1 min-w-0 h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-900 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-teal-700"
-                  >
-                    {!workspace?.activeVoiceDocId && (
-                      <option value="">
-                        {verifiedVoices.length === 0
-                          ? 'Verify a voice in Voice Clone Studio first'
-                          : workspace?.voiceName || 'Select verified voice'}
-                      </option>
-                    )}
-                    {verifiedVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} (Verified)
-                      </option>
-                    ))}
-                  </select>
-                </div>
+          {clonedVoices.length > 0 && onSelectClonedVoice && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                <label
+                  htmlFor="dialer-active-voice"
+                  className="text-xs font-medium text-slate-600 shrink-0"
+                >
+                  Active Voice
+                </label>
+                <select
+                  id="dialer-active-voice"
+                  value={workspace?.activeVoiceDocId || ''}
+                  onChange={(e) => {
+                    const chosen = clonedVoices.find((v) => v.id === e.target.value);
+                    if (chosen) void onSelectClonedVoice(chosen);
+                  }}
+                  className="flex-1 min-w-0 h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                >
+                  {!workspace?.activeVoiceDocId && (
+                    <option value="">
+                      {workspace?.voiceName || 'Select cloned voice'}
+                    </option>
+                  )}
+                  {clonedVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
               </div>
-            );
-          })()}
+            </div>
+          )}
 
           {errorMsg && (
             <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800">

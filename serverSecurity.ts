@@ -22,6 +22,12 @@ export interface WorkspaceRow {
   active_voice_doc_id: string | null;
   monthly_budget_cents: number;
   balance_cents: number;
+  subdomain_slug?: string | null;
+  brand_name?: string | null;
+  brand_tagline?: string | null;
+  brand_logo_url?: string | null;
+  brand_accent_color?: string | null;
+  personal_greeting?: string | null;
 }
 
 export interface WorkspaceMemberRow {

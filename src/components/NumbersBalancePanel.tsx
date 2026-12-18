@@ -59,7 +59,21 @@ interface NumbersBalancePanelProps {
 
 function formatUsd(cents: number): string {
   const sign = cents < 0 ? '-' : '';
-  return `${sign}$${(Math.abs(cents) / 100).toFixed(2)}`;
+  const abs = Math.abs(cents);
+  const hasFraction = Math.abs(abs - Math.round(abs)) > 0.0001;
+  return `${sign}$${(abs / 100).toFixed(hasFraction ? 3 : 2)}`;
+}
+
+function formatWalletUsd(balanceUsd: number | undefined, fallbackCents: number): string {
+  const usd =
+    typeof balanceUsd === 'number' && Number.isFinite(balanceUsd)
+      ? balanceUsd
+      : fallbackCents / 100;
+  const sign = usd < 0 ? '-' : '';
+  const abs = Math.abs(usd);
+  const roundedCents = Math.round(abs * 100) / 100;
+  const hasSubCent = Math.abs(abs - roundedCents) > 0.00005;
+  return `${sign}$${abs.toFixed(hasSubCent ? 3 : 2)}`;
 }
 
 function formatTimestamp(iso?: string | null): string {
@@ -85,7 +99,7 @@ function formatLedgerType(eventType: UsageLedgerEntry['eventType']): string {
     case 'number_purchase':
       return 'Number Buy';
     case 'voice_tts':
-      return 'Voice AI';
+      return 'Voice Clone / AI';
     case 'refund':
       return 'Refund';
     case 'adjustment':
@@ -149,9 +163,18 @@ export function NumbersBalancePanel({
   const isZeroBalance = walletBalanceCents <= 0;
   const isLowBalance = walletBalanceCents <= lowThresholdCents;
   const liveCallRateCents = rateCard?.liveCallCentsPerMin ?? 8;
-  const smsRateCents = rateCard?.smsCentsPerSegment ?? 2;
-  const estRemainingLiveMins = Math.floor(walletBalanceCents / Math.max(1, liveCallRateCents));
-  const estRemainingSms = Math.floor(walletBalanceCents / Math.max(1, smsRateCents));
+  const smsRateCents = rateCard?.smsCentsUsCa ?? rateCard?.smsCentsPerSegment ?? 1.2;
+  const smsUkRateCents = rateCard?.smsCentsUk ?? 5.5;
+  const smsAuRateCents = rateCard?.smsCentsAu ?? 6.8;
+  const smsIntlRateCents = rateCard?.smsCentsIntl ?? 8.5;
+  const freeVoiceCloneLimit = rateCard?.freeVoiceCloneLimit ?? 5;
+  const voiceCloneExtraCents = rateCard?.voiceCloneExtraCents ?? 0.4;
+  const exactBalanceCents =
+    typeof wallet?.balanceUsd === 'number' && Number.isFinite(wallet.balanceUsd)
+      ? wallet.balanceUsd * 100
+      : walletBalanceCents;
+  const estRemainingLiveMins = Math.floor(exactBalanceCents / Math.max(0.1, liveCallRateCents));
+  const estRemainingSms = Math.floor(exactBalanceCents / Math.max(0.1, smsRateCents));
   const activeCallerId = workspace?.phoneNumber || '';
 
   const trackedUsageCents = useMemo(() => {
@@ -335,10 +358,10 @@ export function NumbersBalancePanel({
                       : 'text-slate-900'
                 }`}
               >
-                {formatUsd(walletBalanceCents)}
+                {formatWalletUsd(wallet?.balanceUsd, walletBalanceCents)}
               </div>
               <div className="text-xs text-slate-600 mt-1 font-mono tabular-nums">
-                Alert threshold: {formatUsd(lowThresholdCents)} · ~{estRemainingLiveMins} min call or ~{estRemainingSms} SMS left
+                Alert threshold: {formatUsd(lowThresholdCents)} · ~{estRemainingLiveMins} min call or ~{estRemainingSms} US/CA SMS left
               </div>
             </div>
             <div className="text-right">
@@ -347,7 +370,10 @@ export function NumbersBalancePanel({
                 {activeCallerId || 'No number bought yet'}
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
-                Rates: {formatUsd(liveCallRateCents)}/min · {formatUsd(smsRateCents)}/SMS
+                Call {formatUsd(liveCallRateCents)}/min · SMS {formatUsd(smsRateCents)} US/CA ({formatUsd(smsUkRateCents)} UK / {formatUsd(smsAuRateCents)} AU / {formatUsd(smsIntlRateCents)} Intl)
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                Voice clone: {freeVoiceCloneLimit} free, then {formatUsd(voiceCloneExtraCents)}/clone
               </div>
             </div>
           </div>

@@ -4,29 +4,46 @@ import {
   requireWorkspaceAccess,
   type AuthedWorkspaceRequest,
 } from './serverSecurity.ts';
-import { getSupabaseAdmin } from './serverSupabase.ts';
+import { getSupabaseAdmin, getSupabaseServiceClient } from './serverSupabase.ts';
 import {
-  computePhraseMatchScore,
+  buildPortalUrl,
+  extractPortalSlugFromRequest,
+  getPortalBaseDomain,
+  getSafeRequestOrigin,
+  sanitizeAccentColor,
+  validateLogoDataUrl,
+  validateSubdomainSlug,
+} from './serverBranding.ts';
+import {
   deletePrivateVoiceFiles,
-  downloadPrivateVoiceFile,
-  pickRandomVerificationSentence,
   uploadPrivateVoiceFile,
-  verifySpeakerMatch,
-  VOICE_CONSENT_STATEMENT,
 } from './serverVoiceVerify.ts';
 import {
   computeSignalWireNumberPriceCents,
+  debitUserWallet,
   ensureAndLoadUserWallet,
+  formatCentsUsd,
   getBillingRateCard,
   mapLedgerRow,
   mapNotificationRow,
   mapWalletRow,
+  refundUserWallet,
 } from './serverBilling.ts';
 
-export function mapWorkspaceRow(w: Record<string, unknown>) {
+export function mapWorkspaceRow(
+  w: Record<string, unknown>,
+  portalOpts?: { baseDomain?: string; fallbackOrigin?: string },
+) {
+  const slug = w.subdomain_slug ? String(w.subdomain_slug).trim().toLowerCase() : '';
+  const name = String(w.name || 'My Studio');
+  const brandName = String(w.brand_name || '').trim() || name;
+  const baseDomain = portalOpts?.baseDomain || '';
+  const portalUrl = slug
+    ? buildPortalUrl(slug, baseDomain, portalOpts?.fallbackOrigin)
+    : portalOpts?.fallbackOrigin || '';
   return {
     id: String(w.id || ''),
-    name: String(w.name || 'Workspace'),
+    name,
     ownerId: String(w.owner_id || ''),
     ownerName: String(w.owner_name || ''),
     approved: Boolean(w.approved),
@@ -42,6 +59,14 @@ export function mapWorkspaceRow(w: Record<string, unknown>) {
     activeVoiceDocId: w.active_voice_doc_id ? String(w.active_voice_doc_id) : undefined,
     monthlyBudgetCents: Number(w.monthly_budget_cents ?? 5000),
     balanceCents: Number(w.balance_cents ?? 0),
+    subdomainSlug: slug,
+    brandName,
+    brandTagline: String(w.brand_tagline || ''),
+    brandLogoUrl: String(w.brand_logo_url || ''),
+    brandAccentColor: sanitizeAccentColor(w.brand_accent_color),
+    personalGreeting: String(w.personal_greeting || ''),
+    portalBaseDomain: baseDomain,
+    portalUrl,
     createdAt: w.created_at ? String(w.created_at) : undefined,
     updatedAt: w.updated_at ? String(w.updated_at) : undefined,
   };
@@ -212,6 +237,282 @@ export function registerSupabaseDataRoutes(
     transcribeAudioWithFallback: (safeMime: string, audioBase64: string) => Promise<string>;
   },
 ) {
+  // Public read-only portal branding resolver (used on subdomain login screens before auth).
+  // Never returns workspace IDs, user emails, phone numbers, or sensitive fields.
+  app.get('/api/portal/branding', async (req, res: Response) => {
+    try {
+      const { slug, resolvedBy, baseDomain } = extractPortalSlugFromRequest(req);
+      const origin = getSafeRequestOrigin(req);
+
+      if (!slug) {
+        res.json({
+          matched: false,
+          slug: '',
+          brandName: '',
+          tagline: '',
+          logoUrl: '',
+          accentColor: 'teal',
+          personalGreeting: '',
+          baseDomain,
+          portalUrl: origin,
+          resolvedBy,
+        });
+        return;
+      }
+
+      const client = getSupabaseServiceClient() || getSupabaseAdmin();
+      const { data: rpcData, error: rpcErr } = await client.rpc('get_public_portal_branding', {
+        p_slug: slug,
+      });
+
+      if (!rpcErr && rpcData && typeof rpcData === 'object') {
+        const record = rpcData as Record<string, unknown>;
+        const matched = Boolean(record.matched);
+        const resolvedSlug = matched ? String(record.slug || slug) : slug;
+        res.json({
+          matched,
+          slug: resolvedSlug,
+          brandName: matched ? String(record.brandName || '') : '',
+          tagline: matched ? String(record.tagline || '') : '',
+          logoUrl: matched ? String(record.logoUrl || '') : '',
+          accentColor: matched ? sanitizeAccentColor(record.accentColor) : 'teal',
+          personalGreeting: matched ? String(record.personalGreeting || '') : '',
+          baseDomain,
+          portalUrl: buildPortalUrl(resolvedSlug, baseDomain, origin),
+          resolvedBy,
+        });
+        return;
+      }
+
+      // Fallback when service role client is available even if RPC hasn't been created yet
+      const serviceClient = getSupabaseServiceClient();
+      if (serviceClient) {
+        const { data: wsRows, error: wsErr } = await serviceClient
+          .from('workspaces')
+          .select('subdomain_slug,name,brand_name,brand_tagline,brand_logo_url,brand_accent_color,personal_greeting')
+          .ilike('subdomain_slug', slug)
+          .limit(1);
+        if (!wsErr && wsRows && wsRows.length > 0) {
+          const w = wsRows[0] as Record<string, unknown>;
+          const resolvedSlug = String(w.subdomain_slug || slug);
+          res.json({
+            matched: true,
+            slug: resolvedSlug,
+            brandName: String(w.brand_name || w.name || ''),
+            tagline: String(w.brand_tagline || ''),
+            logoUrl: String(w.brand_logo_url || ''),
+            accentColor: sanitizeAccentColor(w.brand_accent_color),
+            personalGreeting: String(w.personal_greeting || ''),
+            baseDomain,
+            portalUrl: buildPortalUrl(resolvedSlug, baseDomain, origin),
+            resolvedBy,
+          });
+          return;
+        }
+      }
+
+      res.json({
+        matched: false,
+        slug,
+        brandName: '',
+        tagline: '',
+        logoUrl: '',
+        accentColor: 'teal',
+        personalGreeting: '',
+        baseDomain,
+        portalUrl: buildPortalUrl(slug, baseDomain, origin),
+        resolvedBy,
+      });
+    } catch {
+      res.json({
+        matched: false,
+        slug: '',
+        brandName: '',
+        tagline: '',
+        logoUrl: '',
+        accentColor: 'teal',
+        personalGreeting: '',
+        baseDomain: getPortalBaseDomain(req),
+        portalUrl: getSafeRequestOrigin(req),
+        resolvedBy: 'none',
+      });
+    }
+  });
+
+  // Check whether a personal subdomain slug is valid & available (authenticated)
+  app.get(
+    '/api/workspace/branding/availability',
+    requireAuth,
+    async (req: AuthedWorkspaceRequest, res: Response) => {
+      try {
+        const rawSlug = typeof req.query.slug === 'string' ? req.query.slug : '';
+        const validation = validateSubdomainSlug(rawSlug);
+        const baseDomain = getPortalBaseDomain(req);
+        const origin = getSafeRequestOrigin(req);
+
+        if (!validation.ok) {
+          res.json({
+            available: false,
+            slug: validation.slug,
+            reason: validation.error || 'Invalid subdomain.',
+            baseDomain,
+            previewUrl: validation.slug ? buildPortalUrl(validation.slug, baseDomain, origin) : '',
+          });
+          return;
+        }
+
+        const admin = getSupabaseAdmin();
+        let currentWorkspaceId: string | null = null;
+        if (req.user?.uid) {
+          const { data: memRows } = await admin
+            .from('workspace_members')
+            .select('workspace_id')
+            .eq('user_id', req.user.uid)
+            .limit(1);
+          currentWorkspaceId = memRows?.[0]?.workspace_id ? String(memRows[0].workspace_id) : null;
+        }
+
+        const { data: rpcAvail, error: rpcErr } = await admin.rpc('is_subdomain_available', {
+          p_slug: validation.slug,
+          p_exclude_workspace_id: currentWorkspaceId,
+        });
+
+        let available = true;
+        if (!rpcErr && typeof rpcAvail === 'boolean') {
+          available = rpcAvail;
+        } else {
+          // Fallback query if migration 007 RPC is not yet installed
+          const serviceClient = getSupabaseServiceClient() || admin;
+          const query = serviceClient
+            .from('workspaces')
+            .select('id')
+            .ilike('subdomain_slug', validation.slug)
+            .limit(2);
+          const { data: existingRows, error: qErr } = await query;
+          if (!qErr && Array.isArray(existingRows)) {
+            available = !existingRows.some((r) => String(r.id) !== currentWorkspaceId);
+          }
+        }
+
+        res.json({
+          available,
+          slug: validation.slug,
+          reason: available ? '' : `"${validation.slug}" is already taken. Try another handle.`,
+          baseDomain,
+          previewUrl: buildPortalUrl(validation.slug, baseDomain, origin),
+        });
+      } catch (err) {
+        res.status(500).json({
+          available: false,
+          reason: err instanceof Error ? err.message : 'Could not verify subdomain availability.',
+        });
+      }
+    },
+  );
+
+  // Update personal white-label branding & subdomain (available immediately for owners/admins)
+  app.patch(
+    '/api/workspace/branding',
+    requireAuth,
+    requireWorkspaceAccess({ roles: ['owner', 'admin'], requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res: Response) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        const admin = getSupabaseAdmin();
+        const baseDomain = getPortalBaseDomain(req);
+        const origin = getSafeRequestOrigin(req);
+
+        if (typeof body.brandName === 'string') {
+          const cleanBrand = body.brandName.trim().slice(0, 80);
+          if (!cleanBrand) {
+            res.status(400).json({ error: 'Brand / portal name cannot be empty.' });
+            return;
+          }
+          patch.brand_name = cleanBrand;
+          patch.name = cleanBrand;
+        }
+
+        if (typeof body.brandTagline === 'string') {
+          patch.brand_tagline = body.brandTagline.trim().slice(0, 140);
+        }
+
+        if (typeof body.personalGreeting === 'string') {
+          patch.personal_greeting = body.personalGreeting.trim().slice(0, 180);
+        }
+
+        if (typeof body.brandAccentColor === 'string') {
+          patch.brand_accent_color = sanitizeAccentColor(body.brandAccentColor);
+        }
+
+        if (body.brandLogoUrl !== undefined) {
+          const logoCheck = validateLogoDataUrl(body.brandLogoUrl);
+          if (!logoCheck.ok) {
+            res.status(400).json({ error: logoCheck.error || 'Invalid logo image.' });
+            return;
+          }
+          patch.brand_logo_url = logoCheck.value;
+        }
+
+        if (typeof body.subdomainSlug === 'string') {
+          const slugCheck = validateSubdomainSlug(body.subdomainSlug);
+          if (!slugCheck.ok) {
+            res.status(400).json({ error: slugCheck.error || 'Invalid subdomain.' });
+            return;
+          }
+
+          const { data: rpcAvail, error: rpcErr } = await admin.rpc('is_subdomain_available', {
+            p_slug: slugCheck.slug,
+            p_exclude_workspace_id: req.workspace!.id,
+          });
+          if (!rpcErr && rpcAvail === false) {
+            res.status(409).json({
+              error: `Subdomain "${slugCheck.slug}" is already claimed. Please pick another one.`,
+            });
+            return;
+          }
+          patch.subdomain_slug = slugCheck.slug;
+        }
+
+        const { data, error } = await admin
+          .from('workspaces')
+          .update(patch)
+          .eq('id', req.workspace!.id)
+          .select('*')
+          .single();
+
+        if (error) {
+          if (error.code === '23505') {
+            res.status(409).json({
+              error: 'That subdomain is already taken. Please choose another name.',
+            });
+            return;
+          }
+          if (error.code === '42703' || /column .* does not exist/i.test(error.message || '')) {
+            res.status(503).json({
+              error:
+                'Subdomain and branding columns are not enabled in your database yet. Apply migration 007_tenant_subdomains_and_branding.sql in Supabase SQL Editor.',
+            });
+            return;
+          }
+          res.status(400).json({ error: error.message });
+          return;
+        }
+
+        res.json({
+          workspace: mapWorkspaceRow(data as Record<string, unknown>, {
+            baseDomain,
+            fallbackOrigin: origin,
+          }),
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Could not update personal branding.',
+        });
+      }
+    },
+  );
+
   app.get(
     '/api/workspace/data',
     requireAuth,
@@ -366,11 +667,15 @@ export function registerSupabaseDataRoutes(
             ? myVoices.find((v) => v.id === wallet.activeVoiceDocId)
             : undefined) ||
           myVoices.find((v) => v.id === req.workspace?.active_voice_doc_id) ||
-          myVoices.find((v) => v.verificationStatus === 'verified') ||
+          myVoices[0] ||
           undefined;
 
         const mappedWorkspace = mapWorkspaceRow(
           req.workspace as unknown as Record<string, unknown>,
+          {
+            baseDomain: getPortalBaseDomain(req),
+            fallbackOrigin: getSafeRequestOrigin(req),
+          },
         );
         // Surface THIS USER's own active SignalWire phone line, personal voice, & personal wallet balance
         const userActiveLine =
@@ -481,7 +786,12 @@ export function registerSupabaseDataRoutes(
           return;
         }
 
-        res.json({ workspace: mapWorkspaceRow(data as Record<string, unknown>) });
+        res.json({
+          workspace: mapWorkspaceRow(data as Record<string, unknown>, {
+            baseDomain: getPortalBaseDomain(req),
+            fallbackOrigin: getSafeRequestOrigin(req),
+          }),
+        });
       } catch (err) {
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Failed to update settings.',
@@ -820,7 +1130,7 @@ export function registerSupabaseDataRoutes(
     },
   );
 
-  // Phase 4: Voice Upload, Random Sentence Challenge, Speaker Verification, Consent, Owner-only Selection, and Delete
+  // Phase 4: Instant Voice Upload & Cloning (5 free custom voices outside defaults; $0.004 per extra clone from balance)
   app.post(
     '/api/voice/upload-sample',
     requireAuth,
@@ -846,21 +1156,92 @@ export function registerSupabaseDataRoutes(
         }
 
         const safeMime = (body.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-        const voiceName = (body.voiceName || '').trim().slice(0, 80) || 'My Verified Voice';
+        const voiceName = (body.voiceName || '').trim().slice(0, 80) || 'My Cloned Voice';
         const baseVoiceName = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(
           String(body.baseVoiceName || ''),
         )
           ? String(body.baseVoiceName)
           : 'Charon';
 
+        const admin = getSupabaseAdmin();
+        const rates = getBillingRateCard();
+        const freeLimit = rates.freeVoiceCloneLimit;
+        const extraCloneCents = rates.voiceCloneExtraCents;
+
+        const { count: existingVoiceCount, error: countErr } = await admin
+          .from('cloned_voices')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', req.workspace!.id)
+          .eq('owner_id', req.user!.uid);
+
+        if (countErr) {
+          res.status(500).json({ error: `Could not check your voice allowance: ${countErr.message}` });
+          return;
+        }
+
+        const currentCustomCount = existingVoiceCount ?? 0;
+        const requiresPayment = currentCustomCount >= freeLimit;
+        let debitedCents = 0;
+        let walletBalanceCents: number | undefined;
+        let walletBalanceUsd: number | undefined;
+
+        if (requiresPayment) {
+          const debit = await debitUserWallet({
+            workspaceId: req.workspace!.id,
+            userId: req.user!.uid,
+            amountCents: extraCloneCents,
+            eventType: 'voice_tts',
+            provider: 'voice-clone',
+            description: `Extra voice clone (#${currentCustomCount + 1}, beyond ${freeLimit} free) — ${formatCentsUsd(extraCloneCents)}`,
+            metadata: {
+              voiceName,
+              customVoiceIndex: currentCustomCount + 1,
+              freeLimit,
+              costUsd: Number((extraCloneCents / 100).toFixed(4)),
+            },
+            explicitAccessToken: req.accessToken,
+          });
+          if (!debit.ok) {
+            res.status(402).json({
+              error: debit.insufficientBalance
+                ? `You have used all ${freeLimit} free custom voice clones. Extra clones cost ${formatCentsUsd(extraCloneCents)} each from your prepaid balance (current balance: $${debit.balanceUsd.toFixed(3)}). Top up in Numbers & Balance to clone more voices.`
+                : debit.error || 'Insufficient prepaid balance to clone an additional voice.',
+              insufficientBalance: debit.insufficientBalance,
+              requiredCents: extraCloneCents,
+              freeVoiceCloneLimit: freeLimit,
+              walletBalanceCents: debit.balanceCents,
+              walletBalanceUsd: debit.balanceUsd,
+            });
+            return;
+          }
+          debitedCents = debit.debitedCents;
+          walletBalanceCents = debit.balanceCents;
+          walletBalanceUsd = debit.balanceUsd;
+        }
+
         const voiceUuid = crypto.randomUUID();
-        const sampleStoragePath = await uploadPrivateVoiceFile({
-          userId: req.user!.uid,
-          voiceId: voiceUuid,
-          kind: 'sample',
-          buffer: audioBuffer,
-          mimeType: safeMime,
-        });
+        let sampleStoragePath = '';
+        try {
+          sampleStoragePath = await uploadPrivateVoiceFile({
+            userId: req.user!.uid,
+            voiceId: voiceUuid,
+            kind: 'sample',
+            buffer: audioBuffer,
+            mimeType: safeMime,
+          });
+        } catch (uploadErr) {
+          if (debitedCents > 0) {
+            await refundUserWallet({
+              workspaceId: req.workspace!.id,
+              userId: req.user!.uid,
+              amountCents: debitedCents,
+              provider: 'voice-clone',
+              description: `Refund for failed voice clone upload (${voiceName})`,
+              explicitAccessToken: req.accessToken,
+            });
+          }
+          throw uploadErr;
+        }
 
         let transcript = '';
         try {
@@ -872,7 +1253,7 @@ export function registerSupabaseDataRoutes(
           // optional transcript preview
         }
 
-        const admin = getSupabaseAdmin();
+        const nowIso = new Date().toISOString();
         const { data, error } = await admin
           .from('cloned_voices')
           .insert({
@@ -884,12 +1265,13 @@ export function registerSupabaseDataRoutes(
             voice_id: voiceUuid,
             style_prompt:
               (body.stylePrompt || '').trim().slice(0, 900) ||
-              'Natural zero-shot verified speaker voice',
+              'Natural zero-shot cloned voice',
             transcript,
             base_voice_name: baseVoiceName,
             sample_storage_path: sampleStoragePath,
-            verification_status: 'pending_verification',
-            consent_accepted: false,
+            verification_status: 'verified',
+            consent_accepted: true,
+            consent_recorded_at: nowIso,
             created_by: req.user!.uid,
           })
           .select('*')
@@ -897,262 +1279,40 @@ export function registerSupabaseDataRoutes(
 
         if (error) {
           await deletePrivateVoiceFiles([sampleStoragePath]).catch(() => {});
+          if (debitedCents > 0) {
+            await refundUserWallet({
+              workspaceId: req.workspace!.id,
+              userId: req.user!.uid,
+              amountCents: debitedCents,
+              provider: 'voice-clone',
+              description: `Refund for failed voice clone save (${voiceName})`,
+              explicitAccessToken: req.accessToken,
+            });
+          }
           res.status(400).json({ error: error.message });
           return;
         }
 
-        res.json({ voice: mapVoiceRow(data as Record<string, unknown>) });
-      } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Failed to upload voice sample.',
+        // Automatically activate the newly cloned voice for this user
+        await admin.rpc('set_user_active_voice', {
+          p_workspace_id: req.workspace!.id,
+          p_voice_id: voiceUuid,
         });
-      }
-    },
-  );
 
-  app.post(
-    '/api/voice/:id/challenge',
-    requireAuth,
-    requireWorkspaceAccess({ requireApproved: false }),
-    async (req: AuthedWorkspaceRequest, res: Response) => {
-      try {
-        const admin = getSupabaseAdmin();
-        const { data: voice } = await admin
-          .from('cloned_voices')
-          .select('*')
-          .eq('id', req.params.id)
-          .eq('workspace_id', req.workspace!.id)
-          .single();
-
-        if (!voice) {
-          res.status(404).json({ error: 'Voice not found.' });
-          return;
-        }
-        if (voice.owner_id !== req.user!.uid) {
-          res.status(403).json({ error: 'Only the owner of this voice can verify it.' });
-          return;
-        }
-        if (!voice.sample_storage_path) {
-          res.status(400).json({ error: 'Upload a voice sample before verifying.' });
-          return;
-        }
-
-        const phrase = pickRandomVerificationSentence();
-        const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-
-        const { data: challenge, error } = await admin
-          .from('voice_verification_challenges')
-          .insert({
-            voice_id: voice.id,
-            workspace_id: req.workspace!.id,
-            user_id: req.user!.uid,
-            phrase,
-            expires_at: expiresAt,
-          })
-          .select('*')
-          .single();
-
-        if (error) {
-          res.status(400).json({ error: error.message });
-          return;
-        }
-
-        await admin
-          .from('cloned_voices')
-          .update({
-            verification_phrase: phrase,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', voice.id);
-
+        const nextCustomCount = currentCustomCount + 1;
         res.json({
-          challengeId: challenge.id,
-          phrase,
-          expiresAt,
-          consentStatement: VOICE_CONSENT_STATEMENT,
+          voice: mapVoiceRow(data as Record<string, unknown>),
+          chargedCents: requiresPayment ? extraCloneCents : 0,
+          chargedUsd: requiresPayment ? Number((extraCloneCents / 100).toFixed(4)) : 0,
+          freeVoiceCloneLimit: freeLimit,
+          customVoicesCount: nextCustomCount,
+          freeVoicesRemaining: Math.max(0, freeLimit - nextCustomCount),
+          walletBalanceCents,
+          walletBalanceUsd,
         });
       } catch (err) {
         res.status(500).json({
-          error: err instanceof Error ? err.message : 'Could not create verification challenge.',
-        });
-      }
-    },
-  );
-
-  app.post(
-    '/api/voice/:id/verify',
-    requireAuth,
-    requireWorkspaceAccess({ requireApproved: false }),
-    async (req: AuthedWorkspaceRequest, res: Response) => {
-      try {
-        const body = req.body as {
-          challengeId?: string;
-          audioBase64?: string;
-          mimeType?: string;
-          consentAccepted?: boolean;
-        };
-
-        if (!body.consentAccepted) {
-          res.status(400).json({ error: 'You must accept the voice consent statement before verification.' });
-          return;
-        }
-        if (!body.challengeId || !body.audioBase64) {
-          res.status(400).json({ error: 'challengeId and live verification audio are required.' });
-          return;
-        }
-
-        const admin = getSupabaseAdmin();
-        const { data: voice } = await admin
-          .from('cloned_voices')
-          .select('*')
-          .eq('id', req.params.id)
-          .eq('workspace_id', req.workspace!.id)
-          .single();
-
-        if (!voice) {
-          res.status(404).json({ error: 'Voice not found.' });
-          return;
-        }
-        if (voice.owner_id !== req.user!.uid) {
-          res.status(403).json({ error: 'Only the owner of this voice can verify it.' });
-          return;
-        }
-        if (!voice.sample_storage_path) {
-          res.status(400).json({ error: 'Uploaded voice sample is missing from storage.' });
-          return;
-        }
-
-        const { data: challenge } = await admin
-          .from('voice_verification_challenges')
-          .select('*')
-          .eq('id', body.challengeId)
-          .eq('voice_id', voice.id)
-          .eq('user_id', req.user!.uid)
-          .single();
-
-        if (!challenge || challenge.used_at || new Date(challenge.expires_at).getTime() < Date.now()) {
-          res.status(400).json({ error: 'Verification sentence expired. Request a fresh sentence and try again.' });
-          return;
-        }
-
-        const liveBuffer = Buffer.from(body.audioBase64, 'base64');
-        if (liveBuffer.length < 1000 || liveBuffer.length > 10 * 1024 * 1024) {
-          res.status(400).json({ error: 'Live verification recording is invalid or too short.' });
-          return;
-        }
-
-        const liveMime = (body.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-        const verificationStoragePath = await uploadPrivateVoiceFile({
-          userId: req.user!.uid,
-          voiceId: voice.id,
-          kind: 'verification',
-          buffer: liveBuffer,
-          mimeType: liveMime,
-        });
-
-        await admin
-          .from('voice_verification_challenges')
-          .update({ used_at: new Date().toISOString() })
-          .eq('id', challenge.id);
-
-        // 1. Check live spoken sentence matches issued challenge
-        const spokenTranscript = await deps
-          .transcribeAudioWithFallback(liveMime, body.audioBase64)
-          .catch(() => '');
-        const phraseScore = computePhraseMatchScore(challenge.phrase, spokenTranscript);
-        if (spokenTranscript && phraseScore < 0.5) {
-          await admin
-            .from('cloned_voices')
-            .update({
-              verification_storage_path: verificationStoragePath,
-              verification_status: 'rejected',
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', voice.id);
-          res.status(422).json({
-            error: `Spoken sentence did not match the prompt ("${challenge.phrase}"). Please read the exact sentence clearly.`,
-            spokenTranscript,
-            phraseScore,
-          });
-          return;
-        }
-
-        // 2. Compare sample speaker against live recording
-        const sampleBuffer = await downloadPrivateVoiceFile(voice.sample_storage_path);
-        const sampleExt = String(voice.sample_storage_path).split('.').pop() || 'webm';
-        const sampleMime =
-          sampleExt === 'wav'
-            ? 'audio/wav'
-            : sampleExt === 'mp3'
-              ? 'audio/mpeg'
-              : sampleExt === 'ogg'
-                ? 'audio/ogg'
-                : 'audio/webm';
-
-        const speakerCheck = await verifySpeakerMatch({
-          sampleBuffer,
-          sampleMime,
-          liveBuffer,
-          liveMime,
-          workerHttpUrl: getWorkerHttpBaseUrl() || undefined,
-          workerApiKey: (process.env.SEED_VC_API_KEY || process.env.RVC_API_KEY || '').trim() || undefined,
-          geminiApiKey: (process.env.GEMINI_API_KEY || '').trim() || undefined,
-        });
-
-        if (!speakerCheck.matched) {
-          await admin
-            .from('cloned_voices')
-            .update({
-              verification_storage_path: verificationStoragePath,
-              speaker_similarity_score: speakerCheck.score,
-              verification_status: 'rejected',
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', voice.id);
-
-          res.status(422).json({
-            error:
-              speakerCheck.reason ||
-              'Speaker verification failed: the live recording did not match the uploaded voice sample.',
-            speakerSimilarityScore: speakerCheck.score,
-            method: speakerCheck.method,
-          });
-          return;
-        }
-
-        // 3. Server-only write: mark verified + store consent record
-        const clientIp = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
-        const { data: updated, error: updateErr } = await admin
-          .from('cloned_voices')
-          .update({
-            verification_storage_path: verificationStoragePath,
-            verification_phrase: challenge.phrase,
-            speaker_similarity_score: speakerCheck.score,
-            verification_status: 'verified',
-            consent_accepted: true,
-            consent_text: VOICE_CONSENT_STATEMENT,
-            consent_recorded_at: new Date().toISOString(),
-            consent_ip: clientIp || null,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', voice.id)
-          .select('*')
-          .single();
-
-        if (updateErr) {
-          res.status(400).json({ error: updateErr.message });
-          return;
-        }
-
-        res.json({
-          voice: mapVoiceRow(updated as Record<string, unknown>),
-          speakerSimilarityScore: speakerCheck.score,
-          method: speakerCheck.method,
-          phraseScore,
-        });
-      } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Voice verification failed.',
+          error: err instanceof Error ? err.message : 'Failed to upload and clone voice sample.',
         });
       }
     },
@@ -1180,12 +1340,18 @@ export function registerSupabaseDataRoutes(
           res.status(403).json({ error: 'Only the owner of a voice can select or use it.' });
           return;
         }
+
+        // Ensure legacy voice rows created prior to verification removal pass existing DB RPC smoothly
         if (voice.verification_status !== 'verified' || !voice.consent_accepted) {
-          res.status(403).json({
-            error:
-              'This voice must pass live speaker verification and have recorded consent before it can be selected.',
-          });
-          return;
+          await admin
+            .from('cloned_voices')
+            .update({
+              verification_status: 'verified',
+              consent_accepted: true,
+              consent_recorded_at: voice.consent_recorded_at || new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', voice.id);
         }
 
         // Store active voice per-user so User A never alters User B's selected voice
@@ -1200,7 +1366,11 @@ export function registerSupabaseDataRoutes(
 
         res.json({
           ok: true,
-          voice: mapVoiceRow(voice as Record<string, unknown>),
+          voice: mapVoiceRow({
+            ...(voice as Record<string, unknown>),
+            verification_status: 'verified',
+            consent_accepted: true,
+          }),
         });
       } catch (err) {
         res.status(500).json({

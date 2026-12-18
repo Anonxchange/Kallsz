@@ -14,6 +14,8 @@ import {
   X,
   Sparkles,
   AlertTriangle,
+  Palette,
+  Globe,
 } from 'lucide-react';
 import { formatCallServerLabel } from './utils/serverLabels';
 import {
@@ -31,6 +33,7 @@ import type {
   ActiveTab,
   BaseVoiceName,
   BillingRateCard,
+  BrandAccentColor,
   CallLog,
   CallStatusEvent,
   CarrierBalanceSnapshot,
@@ -39,6 +42,7 @@ import type {
   IncomingCallEvent,
   OwnedPhoneNumber,
   ProviderStatus,
+  PublicPortalBranding,
   SelectableTelephonyCarrier,
   SmsMessage,
   StaffInvite,
@@ -57,8 +61,17 @@ import { NumbersBalancePanel } from './components/NumbersBalancePanel';
 import { ContactsPanel } from './components/ContactsPanel';
 import { StaffPanel } from './components/StaffPanel';
 import { StackCostPanel } from './components/StackCostPanel';
+import { BrandingSettingsPanel } from './components/BrandingSettingsPanel';
 import { readJsonResponse } from './utils/http';
 import { playHangupTone, startInboundRingtone, unlockAudio } from './utils/ringtone';
+import {
+  BRAND_THEME_LIST,
+  applyDocumentBranding,
+  getBrandInitials,
+  getBrandTheme,
+  isValidRasterLogoDataUrl,
+  normalizeClientSubdomain,
+} from './utils/brandTheme';
 
 function normalizePhoneDigits(phone?: string): string {
   return (phone || '').replace(/\D/g, '');
@@ -81,11 +94,14 @@ export default function App() {
   const [authName, setAuthName] = useState('');
   const [onboardingError, setOnboardingError] = useState('');
   const [onboardingWorkspaceName, setOnboardingWorkspaceName] = useState('');
+  const [onboardingSubdomain, setOnboardingSubdomain] = useState('');
+  const [onboardingAccentColor, setOnboardingAccentColor] = useState<BrandAccentColor>('teal');
   const [onboardingInviteToken, setOnboardingInviteToken] = useState('');
   const [submittingOnboarding, setSubmittingOnboarding] = useState(false);
   const [migrationMissing, setMigrationMissing] = useState<string[]>([]);
   const [migrationMessage, setMigrationMessage] = useState('');
   const [sessionRefreshKey, setSessionRefreshKey] = useState(0);
+  const [portalBranding, setPortalBranding] = useState<PublicPortalBranding | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dialer');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -197,6 +213,51 @@ export default function App() {
     return getSupabaseAccessToken();
   }, []);
 
+  // Resolve public white-label portal branding from subdomain (or ?portal=<slug>) before login
+  useEffect(() => {
+    let cancelled = false;
+    const loadPortalBranding = async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const queryPortal = params.get('portal')?.trim() || '';
+        const url = queryPortal
+          ? `/api/portal/branding?portal=${encodeURIComponent(queryPortal)}`
+          : '/api/portal/branding';
+        const resp = await fetch(url);
+        if (!resp.ok) return;
+        const data = await readJsonResponse<PublicPortalBranding>(resp);
+        if (!cancelled) {
+          setPortalBranding(data);
+        }
+      } catch {
+        // Non-fatal fallback to default branding
+      }
+    };
+    void loadPortalBranding();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Sync browser tab title & favicon with active personal brand or subdomain login brand
+  useEffect(() => {
+    if (workspace) {
+      applyDocumentBranding(
+        workspace.brandName || workspace.name,
+        workspace.brandLogoUrl,
+        workspace.brandAccentColor,
+      );
+    } else if (portalBranding?.matched) {
+      applyDocumentBranding(
+        portalBranding.brandName,
+        portalBranding.logoUrl,
+        portalBranding.accentColor,
+      );
+    } else {
+      applyDocumentBranding('', '', 'teal');
+    }
+  }, [workspace, portalBranding]);
+
   useEffect(() => {
     if (!supabase) {
       setUser(null);
@@ -295,6 +356,14 @@ export default function App() {
             active_voice_doc_id?: string | null;
             monthly_budget_cents?: number;
             balance_cents?: number;
+            subdomain_slug?: string | null;
+            brand_name?: string | null;
+            brand_tagline?: string | null;
+            brand_logo_url?: string | null;
+            brand_accent_color?: BrandAccentColor | null;
+            personal_greeting?: string | null;
+            portal_base_domain?: string | null;
+            portal_url?: string | null;
           } | null;
         }>(resp);
 
@@ -319,7 +388,9 @@ export default function App() {
 
         if (data.needsOnboarding || !data.membership?.workspace_id) {
           const firstName = user.displayName.split(' ')[0] || 'My';
-          setOnboardingWorkspaceName((prev) => prev || `${firstName} Workspace`);
+          const defaultStudioName = `${firstName}'s Studio`;
+          setOnboardingWorkspaceName((prev) => prev || defaultStudioName);
+          setOnboardingSubdomain((prev) => prev || normalizeClientSubdomain(firstName));
           setAccessState('onboarding');
           return;
         }
@@ -346,9 +417,10 @@ export default function App() {
         setActiveWorkspaceId(wsId);
 
         if (data.workspace) {
+          const wsName = data.workspace.name || 'My Studio';
           setWorkspace({
             id: data.workspace.id || wsId,
-            name: data.workspace.name || 'Workspace',
+            name: wsName,
             ownerId: data.workspace.owner_id || user.uid,
             ownerName: data.workspace.owner_name || user.displayName,
             approved: Boolean(data.workspace.approved),
@@ -367,6 +439,14 @@ export default function App() {
             activeVoiceDocId: data.workspace.active_voice_doc_id || undefined,
             monthlyBudgetCents: data.workspace.monthly_budget_cents ?? 5000,
             balanceCents: data.workspace.balance_cents ?? 0,
+            subdomainSlug: data.workspace.subdomain_slug || '',
+            brandName: data.workspace.brand_name || wsName,
+            brandTagline: data.workspace.brand_tagline || '',
+            brandLogoUrl: data.workspace.brand_logo_url || '',
+            brandAccentColor: data.workspace.brand_accent_color || 'teal',
+            personalGreeting: data.workspace.personal_greeting || '',
+            portalBaseDomain: data.workspace.portal_base_domain || '',
+            portalUrl: data.workspace.portal_url || '',
           });
         }
 
@@ -887,21 +967,28 @@ export default function App() {
     setSubmittingOnboarding(true);
     try {
       const token = await getToken();
+      const cleanName = onboardingWorkspaceName.trim();
+      const cleanSlug = normalizeClientSubdomain(onboardingSubdomain);
       const resp = await fetch('/api/auth/create-workspace', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ name: onboardingWorkspaceName.trim() }),
+        body: JSON.stringify({
+          name: cleanName,
+          brandName: cleanName,
+          subdomainSlug: cleanSlug || undefined,
+          accentColor: onboardingAccentColor,
+        }),
       });
       const data = await readJsonResponse<{ error?: string }>(resp);
       if (!resp.ok) {
-        throw new Error(data.error || 'Could not create workspace.');
+        throw new Error(data.error || 'Could not create your private portal.');
       }
       setSessionRefreshKey((k) => k + 1);
     } catch (err) {
-      setOnboardingError(err instanceof Error ? err.message : 'Could not create workspace.');
+      setOnboardingError(err instanceof Error ? err.message : 'Could not create your private portal.');
     } finally {
       setSubmittingOnboarding(false);
     }
@@ -1454,22 +1541,63 @@ export default function App() {
   }
 
   if (!user) {
+    const loginBrandName = portalBranding?.matched
+      ? portalBranding.brandName
+      : 'Voice & SMS Studio';
+    const loginTagline =
+      portalBranding?.matched && portalBranding.tagline
+        ? portalBranding.tagline
+        : 'Private Voice Calling & SMS Portal';
+    const loginGreeting =
+      portalBranding?.matched && portalBranding.personalGreeting
+        ? portalBranding.personalGreeting
+        : portalBranding?.matched
+          ? `Sign in to access ${loginBrandName}'s private phone lines, cloned voices, and messages.`
+          : 'Sign in or create your own private voice studio with dedicated numbers, custom cloned voices, and SMS.';
+    const loginTheme = getBrandTheme(portalBranding?.matched ? portalBranding.accentColor : 'teal');
+    const loginLogoUrl = portalBranding?.matched ? portalBranding.logoUrl : '';
+    const loginSubdomainLabel = portalBranding?.matched && portalBranding.slug
+      ? portalBranding.baseDomain
+        ? `${portalBranding.slug}.${portalBranding.baseDomain}`
+        : `${portalBranding.slug} · Private Portal`
+      : '';
+
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 space-y-6">
-          <div className="space-y-2">
-            <span className="text-lg font-bold tracking-tight text-slate-900">Kall</span>
-            <h1 className="text-2xl font-semibold text-slate-900">
-              Voice Calling &amp; SMS Workspace
-            </h1>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Sign in to access your dedicated phone numbers, verified voices, live calling, and SMS messaging.
-            </p>
+          <div className="space-y-3">
+            <div className="flex items-center gap-3">
+              {isValidRasterLogoDataUrl(loginLogoUrl) ? (
+                <img
+                  src={loginLogoUrl}
+                  alt={loginBrandName}
+                  className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0"
+                />
+              ) : (
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center text-sm font-bold shrink-0 ${loginTheme.badgeBg}`}
+                >
+                  {getBrandInitials(loginBrandName)}
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="text-lg font-bold tracking-tight text-slate-900 truncate">
+                  {loginBrandName}
+                </div>
+                {loginSubdomainLabel && (
+                  <div className="text-xs font-mono text-slate-500 truncate">
+                    {loginSubdomainLabel}
+                  </div>
+                )}
+              </div>
+            </div>
+            <h1 className="text-xl font-semibold text-slate-900">{loginTagline}</h1>
+            <p className="text-sm text-slate-600 leading-relaxed">{loginGreeting}</p>
           </div>
 
           {!isSupabaseConfigured && (
             <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
-              Sign-in is temporarily unavailable while workspace services finish starting. Please try again in a moment.
+              Sign-in is temporarily unavailable while services finish starting. Please try again in a moment.
             </p>
           )}
 
@@ -1524,7 +1652,7 @@ export default function App() {
                   onChange={(e) => setAuthName(e.target.value)}
                   placeholder="Alex Rivera"
                   autoComplete="name"
-                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  className={`w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 ${loginTheme.ringFocus}`}
                 />
               </div>
             )}
@@ -1537,7 +1665,7 @@ export default function App() {
                 onChange={(e) => setAuthEmail(e.target.value)}
                 placeholder="you@company.com"
                 autoComplete="email"
-                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                className={`w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 ${loginTheme.ringFocus}`}
               />
             </div>
             <div>
@@ -1550,19 +1678,19 @@ export default function App() {
                 onChange={(e) => setAuthPassword(e.target.value)}
                 placeholder="At least 6 characters"
                 autoComplete={authMode === 'signin' ? 'current-password' : 'new-password'}
-                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                className={`w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 ${loginTheme.ringFocus}`}
               />
             </div>
             <button
               type="submit"
               disabled={signingIn || !isSupabaseConfigured}
-              className="w-full h-10 px-4 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors"
+              className={`w-full h-10 px-4 text-sm font-semibold text-white disabled:opacity-60 rounded-lg transition-colors ${loginTheme.primaryBg} ${loginTheme.primaryHover}`}
             >
               {signingIn
                 ? 'Please wait...'
                 : authMode === 'signin'
                   ? 'Sign In with Email'
-                  : 'Create Account'}
+                  : 'Create My Private Account'}
             </button>
           </form>
 
@@ -1582,7 +1710,7 @@ export default function App() {
           </button>
 
           <p className="text-xs text-slate-500">
-            Every account includes private contacts, dedicated numbers, and full call &amp; SMS history.
+            Your account comes with its own private subdomain, dedicated phone numbers, custom cloned voices, and isolated call &amp; SMS history.
           </p>
         </div>
       </div>
@@ -1594,9 +1722,9 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 space-y-5">
           <div className="space-y-1.5">
-            <h1 className="text-xl font-semibold text-slate-900">Workspace Service Initializing</h1>
+            <h1 className="text-xl font-semibold text-slate-900">Portal Services Initializing</h1>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Signed in as <span className="font-medium text-slate-900">{user.email}</span>. We are finishing setup for workspace services. Please wait a moment and try again.
+              Signed in as <span className="font-medium text-slate-900">{user.email}</span>. We are finishing setup for your private portal. Please wait a moment and try again.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -1621,14 +1749,18 @@ export default function App() {
   }
 
   if (accessState === 'onboarding') {
+    const onboardingTheme = getBrandTheme(onboardingAccentColor);
+    const onboardingBaseDomain = portalBranding?.baseDomain || '';
+    const previewOnboardingSlug = normalizeClientSubdomain(onboardingSubdomain) || 'your-name';
+
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8 space-y-6">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1">
-              <h1 className="text-xl font-semibold text-slate-900">Set Up Your Workspace</h1>
+              <h1 className="text-xl font-semibold text-slate-900">Claim Your Personal Portal</h1>
               <p className="text-sm text-slate-600">
-                Signed in as <span className="font-mono text-slate-900">{user.email}</span>. Create a new workspace or accept a team invite.
+                Signed in as <span className="font-mono text-slate-900">{user.email}</span>. Name your private calling studio and pick your personal subdomain address.
               </p>
             </div>
             <button
@@ -1646,31 +1778,92 @@ export default function App() {
             </p>
           )}
 
-          <form onSubmit={handleCreateWorkspace} className="space-y-3 border-b border-slate-200 pb-5">
-            <label className="block text-sm font-medium text-slate-800">
-              Create a New Workspace
-            </label>
-            <div className="flex gap-2">
+          <form onSubmit={handleCreateWorkspace} className="space-y-4 border-b border-slate-200 pb-6">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Your Brand / Portal Name
+              </label>
               <input
                 type="text"
+                required
+                maxLength={80}
                 value={onboardingWorkspaceName}
-                onChange={(e) => setOnboardingWorkspaceName(e.target.value)}
-                placeholder="My Business Workspace"
-                className="flex-1 h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                onChange={(e) => {
+                  setOnboardingWorkspaceName(e.target.value);
+                  if (!onboardingSubdomain) {
+                    setOnboardingSubdomain(normalizeClientSubdomain(e.target.value));
+                  }
+                }}
+                placeholder="Alex Voice Studio"
+                className={`w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 ${onboardingTheme.ringFocus}`}
               />
-              <button
-                type="submit"
-                disabled={submittingOnboarding}
-                className="h-10 px-4 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg whitespace-nowrap"
-              >
-                Create Workspace
-              </button>
             </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Your Personal Subdomain
+              </label>
+              <div className="flex items-stretch rounded-lg border border-slate-300 bg-white overflow-hidden">
+                <input
+                  type="text"
+                  maxLength={32}
+                  value={onboardingSubdomain}
+                  onChange={(e) => setOnboardingSubdomain(e.target.value.toLowerCase())}
+                  placeholder="alex-studio"
+                  className="flex-1 min-w-0 h-10 px-3 text-sm font-mono text-slate-900 focus:outline-none"
+                />
+                <span className="px-3 flex items-center text-xs font-mono text-slate-500 bg-slate-100 border-l border-slate-200 whitespace-nowrap">
+                  {onboardingBaseDomain ? `.${onboardingBaseDomain}` : '· private link'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Your private portal address:{' '}
+                <span className="font-mono text-slate-700">
+                  {onboardingBaseDomain
+                    ? `https://${previewOnboardingSlug}.${onboardingBaseDomain}`
+                    : `${previewOnboardingSlug}`}
+                </span>
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Theme Accent Color
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {BRAND_THEME_LIST.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setOnboardingAccentColor(opt.id)}
+                    className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 ${
+                      onboardingAccentColor === opt.id
+                        ? 'border-slate-900 bg-slate-50 text-slate-900 ring-1 ring-slate-900'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className="w-3 h-3 rounded-full"
+                      style={{ backgroundColor: opt.swatchHex }}
+                    />
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={submittingOnboarding}
+              className={`w-full h-10 px-4 text-sm font-semibold text-white disabled:opacity-60 rounded-lg transition-colors ${onboardingTheme.primaryBg} ${onboardingTheme.primaryHover}`}
+            >
+              {submittingOnboarding ? 'Creating Your Portal...' : 'Launch My Private Portal'}
+            </button>
           </form>
 
           <form onSubmit={handleAcceptInvite} className="space-y-3">
-            <label className="block text-sm font-medium text-slate-800">
-              Or Accept a Team Invite
+            <label className="block text-xs font-semibold text-slate-700">
+              Have an invite token? Join an existing team portal
             </label>
             <div className="flex gap-2">
               <input
@@ -1678,14 +1871,14 @@ export default function App() {
                 value={onboardingInviteToken}
                 onChange={(e) => setOnboardingInviteToken(e.target.value)}
                 placeholder="Paste invite token"
-                className="flex-1 h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                className="flex-1 h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-500"
               />
               <button
                 type="submit"
                 disabled={submittingOnboarding}
                 className="h-10 px-4 text-sm font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg whitespace-nowrap"
               >
-                Accept Invite
+                Join Portal
               </button>
             </div>
           </form>
@@ -1731,23 +1924,44 @@ export default function App() {
   }
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Phone }> = [
-    { id: 'dialer', label: 'Dialer & Calls', icon: Phone },
+    { id: 'dialer', label: 'My Dialer & Calls', icon: Phone },
     { id: 'sms', label: 'Messages', icon: MessageSquare },
-    { id: 'voice', label: 'Voice Clone Studio', icon: Mic },
-    { id: 'numbers', label: 'Numbers & Balance', icon: CreditCard },
-    { id: 'contacts', label: 'Contacts', icon: Users },
-    { id: 'staff', label: 'Staff & Access', icon: Shield },
-    { id: 'stack', label: 'Stack & Cost Guide', icon: SlidersHorizontal },
+    { id: 'voice', label: 'My Voice Studio', icon: Mic },
+    { id: 'numbers', label: 'My Numbers & Balance', icon: CreditCard },
+    { id: 'contacts', label: 'My Contacts', icon: Users },
+    { id: 'branding', label: 'My Brand & Subdomain', icon: Palette },
+    { id: 'staff', label: 'Team Access', icon: Shield },
+    { id: 'stack', label: 'Rates & Call Server', icon: SlidersHorizontal },
   ];
 
-  const activeLabel = navItems.find((n) => n.id === activeTab)?.label || 'Dialer & Calls';
+  const activeTheme = getBrandTheme(workspace?.brandAccentColor);
+  const displayBrandName = workspace?.brandName || workspace?.name || 'My Studio';
+  const displaySubdomain = workspace?.subdomainSlug
+    ? workspace.portalBaseDomain
+      ? `${workspace.subdomainSlug}.${workspace.portalBaseDomain}`
+      : `${workspace.subdomainSlug}`
+    : '';
+  const activeLabel = navItems.find((n) => n.id === activeTab)?.label || 'My Dialer & Calls';
   const activeLineDisplay = workspace?.phoneNumber || 'No number bought';
   const walletBalanceCents = wallet ? wallet.balanceCents : (workspace?.balanceCents ?? 0);
+  const walletBalanceUsd =
+    wallet && typeof wallet.balanceUsd === 'number' && Number.isFinite(wallet.balanceUsd)
+      ? wallet.balanceUsd
+      : walletBalanceCents / 100;
   const lowBalanceThresholdCents = wallet?.lowBalanceThresholdCents ?? 400;
-  const isZeroBalance = Boolean(wallet && wallet.balanceCents <= 0);
+  const isZeroBalance = Boolean(wallet && walletBalanceUsd <= 0);
   const isLowBalance = Boolean(wallet && wallet.balanceCents <= lowBalanceThresholdCents);
   const unreadAlertCount = notifications.filter((n) => !n.read).length;
-  const balanceDisplay = `$${(walletBalanceCents / 100).toFixed(2)}`;
+  const hasSubCentBalance =
+    Math.abs(Math.abs(walletBalanceUsd) - Math.round(Math.abs(walletBalanceUsd) * 100) / 100) > 0.00005;
+  const balanceDisplay = `$${walletBalanceUsd.toFixed(hasSubCentBalance ? 3 : 2)}`;
+
+  const viewingDifferentSubdomain = Boolean(
+    portalBranding?.matched &&
+      portalBranding.slug &&
+      workspace?.subdomainSlug &&
+      portalBranding.slug.toLowerCase() !== workspace.subdomainSlug.toLowerCase(),
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 flex">
@@ -1756,14 +1970,44 @@ export default function App() {
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            RelayTone
-          </span>
+        <div className="h-16 px-4 border-b border-slate-200 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('branding');
+              setMobileNavOpen(false);
+            }}
+            className="flex items-center gap-2.5 min-w-0 text-left group"
+            title="Customize your personal brand & subdomain"
+          >
+            {isValidRasterLogoDataUrl(workspace?.brandLogoUrl) ? (
+              <img
+                src={workspace?.brandLogoUrl}
+                alt={displayBrandName}
+                className="w-8 h-8 rounded-lg object-cover border border-slate-200 shrink-0"
+              />
+            ) : (
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 ${activeTheme.badgeBg}`}
+              >
+                {getBrandInitials(displayBrandName)}
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="text-sm font-bold tracking-tight text-slate-900 truncate group-hover:underline">
+                {displayBrandName}
+              </div>
+              {displaySubdomain && (
+                <div className="text-[11px] font-mono text-slate-500 truncate">
+                  {displaySubdomain}
+                </div>
+              )}
+            </div>
+          </button>
           <button
             type="button"
             onClick={() => setMobileNavOpen(false)}
-            className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900"
+            className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 shrink-0"
             aria-label="Close navigation"
           >
             <X className="w-5 h-5" />
@@ -1784,7 +2028,7 @@ export default function App() {
                 }}
                 className={`w-full h-10 px-3 flex items-center gap-3 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                   active
-                    ? 'bg-teal-50 text-teal-800'
+                    ? `${activeTheme.softBg} ${activeTheme.softText}`
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
@@ -1816,18 +2060,18 @@ export default function App() {
                   ? 'text-red-700'
                   : isLowBalance
                     ? 'text-amber-700'
-                    : 'text-teal-800'
+                    : activeTheme.softText
               }`}
             >
               {balanceDisplay}
             </button>
           </div>
           <div className="truncate font-mono tabular-nums">
-            {providerStatus?.activeTelephonyProvider
-              ? `${formatCallServerLabel(providerStatus.activeTelephonyProvider)} · ${activeLineDisplay}`
-              : providerStatus?.selectedTelephonyProvider
-                ? `${formatCallServerLabel(providerStatus.selectedTelephonyProvider)} · ${activeLineDisplay}`
-                : 'Audio Test mode'}
+            {workspace?.phoneNumber
+              ? `Private Line · ${activeLineDisplay}`
+              : providerStatus?.activeTelephonyProvider
+                ? `${formatCallServerLabel(providerStatus.activeTelephonyProvider)} · ${activeLineDisplay}`
+                : 'Private Voice Studio'}
           </div>
         </div>
       </aside>
@@ -1844,7 +2088,7 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="text-sm text-slate-500 truncate">
-              <span>{workspace?.name || 'Workspace'}</span>
+              <span>{displayBrandName}</span>
               <span className="mx-2 text-slate-300">/</span>
               <span className="font-semibold text-slate-900">{activeLabel}</span>
             </div>
@@ -1856,7 +2100,7 @@ export default function App() {
                 type="button"
                 onClick={handleLoadSamples}
                 disabled={seedingSamples}
-                className="hidden sm:inline-flex h-9 px-3 items-center gap-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className={`hidden sm:inline-flex h-9 px-3 items-center gap-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${activeTheme.softBg} ${activeTheme.softText} ${activeTheme.softHover}`}
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {seedingSamples ? 'Loading...' : 'Load Sample Contacts & Scripts'}
@@ -1881,7 +2125,7 @@ export default function App() {
                     ? 'text-red-700'
                     : isLowBalance
                       ? 'text-amber-700'
-                      : 'text-teal-700'
+                      : activeTheme.iconText
                 }`}
               />
               <span className="font-mono tabular-nums font-semibold">{balanceDisplay}</span>
@@ -1894,7 +2138,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('dialer')}
-              className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className={`h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white rounded-lg transition-colors whitespace-nowrap shrink-0 ${activeTheme.primaryBg} ${activeTheme.primaryHover}`}
             >
               <Phone className="w-3.5 h-3.5" />
               New Call
@@ -1902,7 +2146,7 @@ export default function App() {
 
             <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 pl-2 border-l border-slate-200">
               <span className="max-w-[160px] truncate">{user.email}</span>
-              <span className="text-slate-400">({isOwner ? 'Owner' : 'Staff'})</span>
+              <span className="text-slate-400">({isOwner ? 'Owner' : 'Member'})</span>
             </div>
 
             <button
@@ -1918,6 +2162,26 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-5">
+          {viewingDifferentSubdomain &&
+            workspace?.portalUrl &&
+            /^https?:\/\//i.test(workspace.portalUrl) && (
+            <div className="bg-slate-100 border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-slate-500 shrink-0" />
+                <span>
+                  You are signed in to your private portal <strong>{displayBrandName}</strong>. Your personal address is{' '}
+                  <span className="font-mono text-slate-900">{workspace.portalUrl}</span>.
+                </span>
+              </div>
+              <a
+                href={workspace.portalUrl}
+                className={`h-7 px-3 inline-flex items-center font-semibold text-white rounded-md ${activeTheme.primaryBg} ${activeTheme.primaryHover}`}
+              >
+                Open My Subdomain
+              </a>
+            </div>
+          )}
+
           {workspace && (!workspace.approved || workspace.approvalStatus !== 'approved') && (
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -1925,7 +2189,7 @@ export default function App() {
                 <div className="space-y-1 text-xs text-amber-950">
                   <p className="font-semibold text-sm">Account Activation Pending</p>
                   <p className="leading-relaxed">
-                    Your workspace is awaiting activation before live calling, SMS, and phone number purchases are unlocked. You can set up your voice profile and contacts right away.
+                    Your private portal is awaiting activation before live calling, SMS, and phone number purchases are unlocked. You can personalize your branding, subdomain, voices, and contacts right away.
                   </p>
                 </div>
               </div>
@@ -2072,6 +2336,8 @@ export default function App() {
             <VoiceStudioPanel
               isOwner={isOwner}
               workspace={workspace}
+              wallet={wallet}
+              rateCard={rateCard}
               providerStatus={providerStatus}
               clonedVoices={clonedVoices}
               scripts={scripts}
@@ -2186,6 +2452,15 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'branding' && (
+            <BrandingSettingsPanel
+              isOwner={isOwner}
+              workspace={workspace}
+              getToken={getToken}
+              onSaved={fetchWorkspaceData}
+            />
+          )}
+
           {activeTab === 'staff' && (
             <StaffPanel
               isOwner={isOwner}
@@ -2239,6 +2514,7 @@ export default function App() {
               providerStatus={providerStatus}
               callLogs={callLogs}
               smsMessages={smsMessages}
+              rateCard={rateCard}
               onSelectTelephonyProvider={handleSelectTelephonyProvider}
               switchingTelephony={switchingTelephony}
               onAutoSetupTelnyx={handleAutoSetupTelnyx}

@@ -9,6 +9,12 @@ export interface BillingRateCard {
   liveCallCentsPerMin: number;
   standardCallCentsPerMin: number;
   smsCentsPerSegment: number;
+  smsCentsUsCa: number;
+  smsCentsUk: number;
+  smsCentsAu: number;
+  smsCentsIntl: number;
+  freeVoiceCloneLimit: number;
+  voiceCloneExtraCents: number;
   markupMultiplier: number;
 }
 
@@ -58,6 +64,29 @@ function parsePositiveNum(raw: string | undefined, fallback: number, min = 0): n
 }
 
 export function getBillingRateCard(): BillingRateCard {
+  // Real Call Server (SignalWire) base rates + carrier passthrough + modest retail markup:
+  // - US/CA 10DLC SMS: ~$0.00415 base + ~$0.0035 carrier fee -> $0.012/segment (1.2¢)
+  // - UK (+44) SMS: ~$0.042 carrier termination -> $0.055/segment (5.5¢)
+  // - Australia (+61) SMS: ~$0.052 carrier termination -> $0.068/segment (6.8¢)
+  // - Other International SMS: ~$0.065 avg termination -> $0.085/segment (8.5¢)
+  // - Extra custom voice clone (beyond 5 free outside defaults): $0.004 (0.4¢)
+  const smsCentsUsCa = Number(
+    parsePositiveNum(
+      process.env.BILLING_SMS_CENTS_US_CA || process.env.BILLING_SMS_CENTS_PER_SEGMENT,
+      1.2,
+      0.1,
+    ).toFixed(4),
+  );
+  const smsCentsUk = Number(
+    parsePositiveNum(process.env.BILLING_SMS_CENTS_UK, 5.5, 0.1).toFixed(4),
+  );
+  const smsCentsAu = Number(
+    parsePositiveNum(process.env.BILLING_SMS_CENTS_AU, 6.8, 0.1).toFixed(4),
+  );
+  const smsCentsIntl = Number(
+    parsePositiveNum(process.env.BILLING_SMS_CENTS_INTL, 8.5, 0.1).toFixed(4),
+  );
+
   return {
     lowBalanceThresholdCents: Math.round(
       parsePositiveNum(process.env.BILLING_LOW_BALANCE_THRESHOLD_CENTS, 400, 0),
@@ -68,15 +97,49 @@ export function getBillingRateCard(): BillingRateCard {
     standardCallCentsPerMin: Math.round(
       parsePositiveNum(process.env.BILLING_STANDARD_CALL_CENTS_PER_MIN, 4, 1),
     ),
-    smsCentsPerSegment: Math.round(
-      parsePositiveNum(process.env.BILLING_SMS_CENTS_PER_SEGMENT, 2, 1),
+    smsCentsPerSegment: smsCentsUsCa,
+    smsCentsUsCa,
+    smsCentsUk,
+    smsCentsAu,
+    smsCentsIntl,
+    freeVoiceCloneLimit: Math.round(
+      parsePositiveNum(process.env.BILLING_FREE_VOICE_CLONE_LIMIT, 5, 0),
     ),
-    markupMultiplier: parsePositiveNum(process.env.BILLING_MARKUP_MULTIPLIER, 1.0, 0.1),
+    voiceCloneExtraCents: Number(
+      parsePositiveNum(process.env.BILLING_VOICE_CLONE_EXTRA_CENTS, 0.4, 0.01).toFixed(4),
+    ),
+    markupMultiplier: parsePositiveNum(process.env.BILLING_MARKUP_MULTIPLIER, 1.25, 1.0),
   };
 }
 
 export function formatCentsUsd(cents: number): string {
-  return `$${(Math.max(0, cents) / 100).toFixed(2)}`;
+  const safe = Math.max(0, Number(cents) || 0);
+  const usd = safe / 100;
+  if (safe > 0 && Math.abs(safe - Math.round(safe)) > 0.0001) {
+    return `$${usd.toFixed(safe < 1 ? 3 : 3)}`;
+  }
+  return `$${usd.toFixed(2)}`;
+}
+
+export function getSmsRateCentsForDestination(toPhone?: string | null): {
+  rateCents: number;
+  regionLabel: string;
+} {
+  const rates = getBillingRateCard();
+  const digits = (toPhone || '').replace(/\D/g, '');
+  if (!digits) {
+    return { rateCents: rates.smsCentsUsCa, regionLabel: 'US/CA' };
+  }
+  if ((digits.length === 11 && digits.startsWith('1')) || digits.length === 10) {
+    return { rateCents: rates.smsCentsUsCa, regionLabel: 'US/CA' };
+  }
+  if (digits.startsWith('44')) {
+    return { rateCents: rates.smsCentsUk, regionLabel: 'UK' };
+  }
+  if (digits.startsWith('61')) {
+    return { rateCents: rates.smsCentsAu, regionLabel: 'AU' };
+  }
+  return { rateCents: rates.smsCentsIntl, regionLabel: 'Intl' };
 }
 
 export function applyRetailNumberMarkupCents(carrierBaseCostCents: number): number {
@@ -125,23 +188,32 @@ export function countSmsSegments(body: string): number {
 export function calculateSmsCostCents(
   body: string,
   actualCarrierPriceUsd?: number | null,
-): { costCents: number; segments: number } {
+  toPhone?: string | null,
+): { costCents: number; segments: number; regionLabel: string; rateCentsPerSegment: number } {
   const rates = getBillingRateCard();
   const segments = countSmsSegments(body);
+  const { rateCents, regionLabel } = getSmsRateCentsForDestination(toPhone);
+  const baseRetailCents = Number((segments * rateCents).toFixed(4));
   if (
     typeof actualCarrierPriceUsd === 'number' &&
     Number.isFinite(actualCarrierPriceUsd) &&
     Math.abs(actualCarrierPriceUsd) > 0
   ) {
-    const carrierCents = Math.abs(actualCarrierPriceUsd) * 100 * rates.markupMultiplier;
+    const carrierMarkedUpCents = Number(
+      (Math.abs(actualCarrierPriceUsd) * 100 * rates.markupMultiplier).toFixed(4),
+    );
     return {
-      costCents: Math.max(1, Math.ceil(carrierCents)),
+      costCents: Math.max(baseRetailCents, carrierMarkedUpCents),
       segments,
+      regionLabel,
+      rateCentsPerSegment: rateCents,
     };
   }
   return {
-    costCents: Math.max(1, segments * rates.smsCentsPerSegment),
+    costCents: Math.max(0.4, baseRetailCents),
     segments,
+    regionLabel,
+    rateCentsPerSegment: rateCents,
   };
 }
 
@@ -315,6 +387,11 @@ export async function debitUserWallet(params: {
   const res = data as Record<string, unknown>;
   const ok = Boolean(res.ok);
   const balanceCents = Math.max(0, Math.round(Number(res.balance_cents ?? 0)));
+  const balanceUsd = Number(
+    typeof res.balance_usd === 'number' || typeof res.balance_usd === 'string'
+      ? Number(res.balance_usd).toFixed(4)
+      : (balanceCents / 100).toFixed(4),
+  );
   const threshold = Math.max(
     0,
     Math.round(Number(res.low_balance_threshold_cents ?? getBillingRateCard().lowBalanceThresholdCents)),
@@ -322,13 +399,13 @@ export async function debitUserWallet(params: {
   return {
     ok,
     insufficientBalance: !ok && String(res.error || '') === 'insufficient_balance',
-    debitedCents: Math.max(0, Math.round(Number(res.debited_cents ?? 0))),
-    requiredCents: Math.max(0, Math.round(Number(res.required_cents ?? Math.ceil(params.amountCents)))),
+    debitedCents: Math.max(0, Number(Number(res.debited_cents ?? 0).toFixed(4))),
+    requiredCents: Math.max(0, Number(Number(res.required_cents ?? params.amountCents).toFixed(4))),
     balanceCents,
-    balanceUsd: Number((balanceCents / 100).toFixed(4)),
+    balanceUsd,
     lowBalanceThresholdCents: threshold,
     lowBalance: Boolean(res.low_balance ?? balanceCents <= threshold),
-    exhausted: Boolean(res.exhausted ?? balanceCents <= 0),
+    exhausted: Boolean(res.exhausted ?? balanceUsd <= 0),
     justTriggeredLowAlert: Boolean(res.just_triggered_low_alert),
     error: res.error ? String(res.error) : undefined,
   };
@@ -343,16 +420,17 @@ export async function refundUserWallet(params: {
   description?: string;
   explicitAccessToken?: string;
 }): Promise<boolean> {
-  if (params.amountCents <= 0 || !isSupabaseServerConfigured()) return false;
+  const refundIntCents = Math.round(params.amountCents);
+  if (refundIntCents <= 0 || !isSupabaseServerConfigured()) return false;
   try {
     const client = getBillingDbClient(params.explicitAccessToken);
     const { error } = await client.rpc('refund_user_wallet', {
       p_workspace_id: params.workspaceId,
       p_user_id: params.userId,
-      p_amount_cents: Math.round(params.amountCents),
+      p_amount_cents: refundIntCents,
       p_provider: params.provider || '',
       p_reference_id: params.referenceId || '',
-      p_description: params.description || 'Automatic refund after failed carrier request',
+      p_description: params.description || 'Automatic refund after failed request',
     });
     return !error;
   } catch {

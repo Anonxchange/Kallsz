@@ -70,7 +70,7 @@ export function ContactsPanel({
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Add Contact</h2>
-          <p className="text-sm text-slate-500">Shared customer directory accessible to all active workspace staff.</p>
+          <p className="text-sm text-slate-500">Your private contacts directory for one-click calling and SMS.</p>
         </div>
 
         {errorMsg && (
